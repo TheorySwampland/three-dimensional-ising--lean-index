@@ -10,11 +10,15 @@ On macOS or Linux, use `uv` with an installed Python 3.9+ and SQLite FTS5. To se
 ./lean-find --help
 ./lean-find ward smeared calibration
 ./lean-find -n 1 lattice_realization
+./lean-find StressTensor.IsingIII.TTT.weight
+./lean-find --batch -n 1 'weight IsingIII TTT' 'ward smeared calibration'
 ```
 
 Without `ISING_LEAN`, the command looks for the Ising checkout containing the working directory, then tries `../../Lean/three-dimensional-ising--lean` relative to this repository. Leave the variable unset when switching between worktrees.
 
-All search terms must match the same declaration or its module. Terms support prefixes, and camel case is searchable as separate words. The query `ward smeared calibration` finds `ward_of_two_scale` even though the terms occur on different lines.
+* A single dotted name first looks up the declaration in its source namespace. The result limit applies after disambiguation. If only keyword matches are available, the command labels them on stderr.
+* Keywords must match the same declaration or its module. They support prefixes and camel case. The query `ward smeared calibration` finds `ward_of_two_scale` even though the terms occur on different lines.
+* With `--batch`, quote each query separately. One refresh and one index snapshot serve the whole batch. Each query gets a heading even if it has no hits. The limit `-n` applies to each query.
 
 ## Local data
 

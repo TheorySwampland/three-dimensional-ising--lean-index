@@ -1,7 +1,9 @@
 #!/usr/bin/env -S uv run --offline --no-project --script
-"""Search Ising declaration names, modules and multiline source headers.
+"""Search Ising declarations by qualified name, module or source header.
 
 Try ./lean-find ward smeared calibration
+    ./lean-find StressTensor.IsingIII.TTT.weight
+    ./lean-find --batch 'ward smeared' 'weight IsingIII TTT'
 Set ISING_LEAN to select a source checkout, or run inside that checkout.
 Results include local edits. Verify types and proofs in Lean.
 """
@@ -12,6 +14,8 @@ import hashlib
 import os
 import re
 import sqlite3
+import sys
+from functools import lru_cache
 from glob import iglob
 from pathlib import Path
 
@@ -21,6 +25,10 @@ DECL = re.compile(
     r"(?:theorem|lemma|def|abbrev|structure|class|inductive)\s+([^\s:([{]+)"
 )
 CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+SCOPE = re.compile(
+    r"(?:@\[.*?\]\s+)*(?:(?:noncomputable|public|private|meta)\s+)*"
+    r"(namespace|section|end)(?:\s+([\w'.«»]+))?"
+)
 
 
 def scan(folder, files, roots=None):
@@ -36,10 +44,14 @@ def scan(folder, files, roots=None):
             continue
 
 
-def declarations(path, module):
+def source_lines(path):
     text = Path(path).read_text(encoding="utf-8")
-    lines = re.sub(r"/-.*?-/|--[^\n]*", lambda m: "\n" * m[0].count("\n"),
-                   text, flags=re.S).splitlines()
+    return re.sub(r"/-.*?-/|--[^\n]*", lambda m: "\n" * m[0].count("\n"),
+                  text, flags=re.S).splitlines()
+
+
+def declarations(path, module):
+    lines = source_lines(path)
     for i, line in enumerate(lines):
         match = DECL.match(line)
         if not match:
@@ -51,6 +63,67 @@ def declarations(path, module):
             j += 1
         header = " ".join(" ".join(lines[i:j + 1]).partition(":=")[0].split())
         yield match[1], header, module, CAMEL.sub(" ", module + " " + header), path, i + 1
+
+
+@lru_cache(maxsize=128)
+def qualified_names(path, stamp):
+    # Resolve only candidate files, using the revision recorded in this snapshot.
+    try:
+        lines = source_lines(path)
+        if os.stat(path).st_mtime_ns != stamp:
+            return {}
+    except (FileNotFoundError, UnicodeDecodeError):
+        return {}
+    names = {}
+    scopes = []
+    for line, text in enumerate(lines, 1):
+        if match := DECL.match(text):
+            name = match[1]
+            if name.startswith("_root_."):
+                names[line] = name.removeprefix("_root_.")
+            else:
+                names[line] = ".".join(filter(None, [*scopes, name]))
+        elif match := SCOPE.fullmatch(text.strip()):
+            kind, label = match.groups()
+            if kind == "namespace" and label:
+                scopes.extend(label.split("."))
+            elif kind == "section":
+                scopes.append(None)
+            elif kind == "end" and scopes:
+                count = label.count(".") + 1 if label and scopes[-1] else 1
+                del scopes[-count:]
+    return names
+
+
+def search(db, text, limit):
+    dotted = re.fullmatch(r"(?:[\w'«»]+\.)+[\w'«»]+[!?]?", text)
+    if dotted:
+        goal = text.removeprefix("_root_.")
+        leaf = goal.rsplit(".", 1)[-1]
+        rows = []
+        # Apply the result limit after resolving all competing scopes.
+        for path, line, header, name, stamp in db.execute("""
+            SELECT d.path, d.line, d.header, d.name, f.stamp
+            FROM decl d JOIN file f ON d.path = f.path
+            WHERE decl MATCH ? ORDER BY d.path, d.line
+        """, (f'name : "{leaf}"',)):
+            if name.rsplit(".", 1)[-1] != leaf:
+                continue
+            if qualified_names(path, stamp).get(line) == goal:
+                rows.append((path, line, header))
+                if len(rows) == limit:
+                    break
+        if rows:
+            return rows
+    terms = [word for word in re.findall(r"\w+", text) if word.strip("_")]
+    query = " ".join(f'"{word}"*' for word in terms)
+    rows = db.execute("""
+        SELECT path, line, header FROM decl WHERE decl MATCH ?
+        ORDER BY name = ? COLLATE NOCASE DESC, bm25(decl, 10, 3, 0.3, 0.5), path, line LIMIT ?
+    """, (query, "_".join(text.split()), limit)).fetchall()
+    if dotted and rows:
+        print(f"No exact declaration for {text}. Showing keyword matches.", file=sys.stderr)
+    return rows
 
 
 def refresh(db, guard, roots):
@@ -102,12 +175,13 @@ def refresh(db, guard, roots):
 
 parser = argparse.ArgumentParser(prog="lean-find", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("terms", nargs="+", help="all word prefixes must match")
-parser.add_argument("-n", type=int, default=6, help="maximum hits (default 6)")
+parser.add_argument("terms", nargs="+", help="a qualified name or word prefixes to match together")
+parser.add_argument("--batch", action="store_true", help="run each quoted argument as a separate query")
+parser.add_argument("-n", type=int, default=6, help="maximum hits per query (default 6)")
 args = parser.parse_args()
-terms = [w for w in re.findall(r"\w+", " ".join(args.terms)) if w.strip("_")]
-if not terms or args.n < 1:
-    parser.error("use a word and a positive result count")
+queries = args.terms if args.batch else [" ".join(args.terms)]
+if args.n < 1 or any(not re.search(r"[^\W_]", q) for q in queries):
+    parser.error("use a word in each query and a positive result count")
 
 cwd = Path.cwd()
 marker = "research/stress-tensor-lean/output/StressTensor.lean"
@@ -128,9 +202,10 @@ key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
 db = sqlite3.connect(cache / f"{key}.sqlite3", timeout=30)
 with (cache / f"{key}.lock").open("a") as guard:
     refresh(db, guard, roots)
-query = " ".join(f'"{word}"*' for word in terms)
-for path, line, header in db.execute("""
-    SELECT path, line, header FROM decl WHERE decl MATCH ?
-    ORDER BY name = ? COLLATE NOCASE DESC, bm25(decl, 10, 3, 0.3, 0.5), path, line LIMIT ?
-""", (query, "_".join(args.terms), args.n)):
-    print(f"{os.path.relpath(path, cwd)}:{line}  {header}")
+with db:
+    db.execute("BEGIN")
+    for text in queries:
+        if args.batch:
+            print(f"==> {text}")
+        for path, line, header in search(db, text.strip(), args.n):
+            print(f"{os.path.relpath(path, cwd)}:{line}  {header}")
