@@ -37,17 +37,83 @@ def version(info):
     return info.st_mtime_ns, info.st_ctime_ns, info.st_ino
 
 
-def scan(folder, files, roots=None):
-    for entry in os.scandir(folder):
-        if roots is not None and entry.name.removesuffix(".lean") not in roots:
-            continue
+def entries(folder):
+    if sys.platform == "darwin":
         try:
-            if entry.is_dir(follow_symlinks=False):
-                scan(entry.path, files)
-            elif entry.name.endswith(".lean") and entry.is_file(follow_symlinks=False):
-                files[entry.path] = version(entry.stat(follow_symlinks=False))
-        except FileNotFoundError:
+            return mac_entries(folder)
+        except (ImportError, AttributeError, OSError, ValueError):
+            pass  # Fall back on volumes without bulk attributes.
+    rows = []
+    with os.scandir(folder) as children:
+        for child in children:
+            try:
+                if child.is_dir(follow_symlinks=False):
+                    rows.append((child.name, None))
+                elif child.name.endswith(".lean") and child.is_file(follow_symlinks=False):
+                    rows.append((child.name, version(child.stat(follow_symlinks=False))))
+            except FileNotFoundError:
+                continue
+    return rows
+
+
+@lru_cache(maxsize=1)
+def mac_reader():
+    # Darwin sys/attr.h packs fields in attribute order on 4-byte boundaries.
+    # Read a whole directory before recursing so one buffer serves the scan.
+    import ctypes
+    import struct
+
+    mask = 0x82000C09  # RETURNED_ATTRS | NAME | OBJTYPE | MODTIME | CHGTIME | FILEID
+    attrs = struct.pack("=H2x5I", 5, mask, 0, 0, 0, 0)
+    row = struct.Struct("=II16xiIIqqqqQ")
+    buf = ctypes.create_string_buffer(65536)
+    bulk = ctypes.CDLL(None).getattrlistbulk
+    bulk.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint64)
+    bulk.restype = ctypes.c_int
+    return bulk, attrs, mask, row, buf
+
+
+def mac_entries(folder):
+    bulk, attrs, mask, row, buf = mac_reader()
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    rows = []
+    try:
+        while True:
+            n = bulk(fd, attrs, buf, len(buf), 0)
+            if not n:
+                return rows
+            if n < 0:
+                raise OSError
+            pos = 0
+            for _ in range(n):
+                if pos + row.size > len(buf):
+                    raise ValueError
+                size, returned, offset, length, kind, sec, ns, csec, cns, ino = row.unpack_from(buf, pos)
+                start = pos + 24 + offset  # Offset is relative to the attrreference.
+                if returned != mask or not pos + row.size <= start < start + length <= pos + size <= len(buf):
+                    raise ValueError
+                name = buf[start:start + length - 1].decode("utf-8", "surrogateescape")
+                if kind == 2:  # VDIR
+                    rows.append((name, None))
+                elif kind == 1 and name.endswith(".lean"):  # VREG
+                    rows.append((name, (sec * 10**9 + ns, csec * 10**9 + cns, ino)))
+                pos += size
+    finally:
+        os.close(fd)
+
+
+def scan(folder, files, roots=None):
+    for name, stamp in entries(folder):
+        if roots is not None and name.removesuffix(".lean") not in roots:
             continue
+        path = folder + "/" + name
+        if stamp is None:
+            try:
+                scan(path, files)
+            except FileNotFoundError:
+                continue
+        else:
+            files[path] = stamp
 
 
 def source_lines(path):
