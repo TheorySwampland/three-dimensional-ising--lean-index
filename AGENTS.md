@@ -4,7 +4,7 @@
 
 ## Task
 
-* 查询已有声明，见 [Usage](README.md#usage) 和 `./lean-find --help`。只查本地工程，不检索文献、旧会话或交接。实际证明遵守 [Lean 仓库的约定](https://github.com/TheorySwampland/three-dimensional-ising--lean/blob/main/AGENTS.md)。
+* 查询已有声明，见 [Usage](README.md#usage) 和 `./lean-find --help`。实际证明遵守 [Lean 仓库的约定](https://github.com/TheorySwampland/three-dimensional-ising--lean/blob/main/AGENTS.md)。
 * 调整索引范围，改 [library.txt](config/library.txt)。修改查询或增量更新逻辑，改 [lean-find.py](script/lean-find.py)，保留仓根 `./lean-find` 入口。
 * 检查并发或失效行为时使用临时样例，覆盖首次建库、写入期间读取和工作树隔离。保留使用中的 `tmp/`，不提交数据库与锁文件。
 
