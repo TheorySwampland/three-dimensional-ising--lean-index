@@ -1,8 +1,9 @@
 #!/usr/bin/env -S uv run --offline --no-project --script
 """Find a declaration by name, module and source signature.
 
-Example: ./lean-find ward HasSmearedLimit Calibration
-Includes local edits, skips explicitly private declarations. Check types in Lean.
+Try ./lean-find ward HasSmearedLimit Calibration.
+The index includes local edits and skips explicitly private declarations.
+Check types in Lean.
 """
 
 import argparse
@@ -109,7 +110,7 @@ if not terms or args.n < 1:
 cwd = Path.cwd()
 home = Path(__file__).resolve().parent
 marker = "research/stress-tensor-lean/output/StressTensor.lean"
-default = home.parents[1] / "Lean/three-dimensional-ising--lean"
+default = home.parent.parent / "Lean/three-dimensional-ising--lean"
 local = next((p for p in (cwd, *cwd.parents) if (p / marker).is_file()), default)
 source = Path(os.environ.get("ISING_LEAN", local)).expanduser().resolve()
 if not (source / marker).is_file():
