@@ -6,6 +6,7 @@ Includes local edits, skips explicitly private declarations. Check types in Lean
 """
 
 import argparse
+import fcntl
 import hashlib
 import os
 import re
@@ -51,7 +52,16 @@ def declarations(path, module):
         yield match[1], header, module, CAMEL.sub(" ", module + " " + header), path, i + 1
 
 
-def refresh(db):
+def refresh(db, guard):
+    # One process scans the checkout. Other workers can search the last
+    # complete snapshot. Only a cold start needs to wait for the first scan.
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='decl'").fetchone():
+            fcntl.flock(guard, fcntl.LOCK_SH)
+        return
+    db.execute("PRAGMA journal_mode = WAL")
     db.execute("BEGIN IMMEDIATE")
     db.execute("CREATE TABLE IF NOT EXISTS file(path PRIMARY KEY, stamp INTEGER)")
     db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS decl USING fts5(
@@ -99,7 +109,8 @@ cache = home / "tmp"
 cache.mkdir(exist_ok=True)
 key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
 db = sqlite3.connect(cache / f"{key}.sqlite3", timeout=30)
-refresh(db)
+with (cache / f"{key}.lock").open("a") as guard:
+    refresh(db, guard)
 query = " ".join(f'"{word}"*' for word in terms)
 for path, line, header in db.execute("""
     SELECT path, line, header FROM decl WHERE decl MATCH ?
