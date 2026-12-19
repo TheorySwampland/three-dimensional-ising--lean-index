@@ -1,0 +1,9 @@
+# One root module per line, relative to each research/<unit>/output/.
+# Each name selects Name.lean and the Name/ subtree.
+AtlasTangent
+IsingI
+NonGaussianQFT
+NonzeroQFT
+PositiveFourth
+StressTensor
+UniqueCFT
