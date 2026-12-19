@@ -15,6 +15,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from functools import lru_cache
 from glob import iglob
 from pathlib import Path
@@ -31,6 +32,11 @@ SCOPE = re.compile(
 )
 
 
+def version(info):
+    # Atomic saves can preserve mtime while replacing the file.
+    return info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+
+
 def scan(folder, files, roots=None):
     for entry in os.scandir(folder):
         if roots is not None and entry.name.removesuffix(".lean") not in roots:
@@ -39,7 +45,7 @@ def scan(folder, files, roots=None):
             if entry.is_dir(follow_symlinks=False):
                 scan(entry.path, files)
             elif entry.name.endswith(".lean") and entry.is_file(follow_symlinks=False):
-                files[entry.path] = entry.stat().st_mtime_ns
+                files[entry.path] = version(entry.stat(follow_symlinks=False))
         except FileNotFoundError:
             continue
 
@@ -70,7 +76,7 @@ def qualified_names(path, stamp):
     # Resolve only candidate files, using the revision recorded in this snapshot.
     try:
         lines = source_lines(path)
-        if os.stat(path).st_mtime_ns != stamp:
+        if version(os.stat(path, follow_symlinks=False)) != stamp:
             return {}
     except (FileNotFoundError, UnicodeDecodeError):
         return {}
@@ -95,25 +101,25 @@ def qualified_names(path, stamp):
     return names
 
 
-def search(db, text, limit):
+def search(db, text, limit, previous=False):
     dotted = re.fullmatch(r"(?:[\w'«»]+\.)+[\w'«»]+[!?]?", text)
     if dotted:
         goal = text.removeprefix("_root_.")
         leaf = goal.rsplit(".", 1)[-1]
         rows = []
         # Apply the result limit after resolving all competing scopes.
-        for path, line, header, name, stamp in db.execute("""
-            SELECT d.path, d.line, d.header, d.name, f.stamp
-            FROM decl d JOIN file f ON d.path = f.path
+        for path, line, header, name, *stamp in db.execute("""
+            SELECT d.path, d.line, d.header, d.name, f.stamp, r.changed, r.inode
+            FROM decl d JOIN file f ON d.path = f.path JOIN revision r ON r.id = f.rowid
             WHERE decl MATCH ? ORDER BY d.path, d.line
         """, (f'name : "{leaf}"',)):
             if name.rsplit(".", 1)[-1] != leaf:
                 continue
-            if qualified_names(path, stamp).get(line) == goal:
+            if qualified_names(path, tuple(stamp)).get(line) == goal:
                 rows.append((path, line, header))
                 if len(rows) == limit:
                     break
-        if rows:
+        if rows or previous:
             return rows
     terms = [word for word in re.findall(r"\w+", text) if word.strip("_")]
     query = " ".join(f'"{word}"*' for word in terms)
@@ -121,23 +127,19 @@ def search(db, text, limit):
         SELECT path, line, header FROM decl WHERE decl MATCH ?
         ORDER BY name = ? COLLATE NOCASE DESC, bm25(decl, 10, 3, 0.3, 0.5), path, line LIMIT ?
     """, (query, "_".join(text.split()), limit)).fetchall()
+    if previous and text.isidentifier() and rows:
+        first = DECL.match(rows[0][2])
+        if not first or first[1].casefold() != text.casefold():
+            return []
     if dotted and rows:
         print(f"No exact declaration for {text}. Showing keyword matches.", file=sys.stderr)
     return rows
 
 
-def refresh(db, guard, roots):
-    # One process scans the checkout. Other workers can search the last
-    # complete snapshot. Only a cold start needs to wait for the first scan.
-    try:
-        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        ready = "SELECT 1 FROM sqlite_master WHERE name='decl'"
-        if db.execute(ready).fetchone():
-            return
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        if db.execute(ready).fetchone():
-            return
+def refresh(db, roots):
+    # An old index has no inode data. Recheck files whose status changed
+    # after that database was written, even when a save preserved their mtime.
+    last_write = os.stat(db.execute("PRAGMA database_list").fetchone()[2]).st_mtime_ns
     current = {}
     for root in iglob("research/*/output"):
         scan(root, current, roots)
@@ -148,29 +150,109 @@ def refresh(db, guard, roots):
     db.execute("CREATE TABLE IF NOT EXISTS file(path PRIMARY KEY, stamp INTEGER)")
     db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS decl USING fts5(
         name, header, module, words, path UNINDEXED, line UNINDEXED)""")
-    old = dict(db.execute("SELECT * FROM file"))
+    # Keep the original file and FTS tables usable during a rolling update.
+    db.execute("CREATE TABLE IF NOT EXISTS revision(id INTEGER PRIMARY KEY, changed INTEGER, inode INTEGER)")
+    old = {p: (m, c, i) for p, m, c, i in db.execute("""
+        SELECT path, stamp, changed, inode FROM file LEFT JOIN revision ON file.rowid = revision.id
+    """)}
     if old == current:
         db.commit()
         return
     for path in old.keys() | current.keys():
         if old.get(path) == current.get(path):
             continue
+        if (path in old and path in current and old[path] == (current[path][0], None, None)
+                and current[path][1] < last_write):
+            # Seed identity for unchanged legacy rows without re-indexing declarations.
+            db.execute("INSERT INTO revision SELECT rowid, ?, ? FROM file WHERE path=?",
+                       (*current[path][1:], path))
+            continue
         module = path.split("/output/")[1][:-5].replace("/", ".")
         if path in current:
             try:
                 rows = list(declarations(path, module))
-                if os.stat(path).st_mtime_ns != current[path]:
+                if version(os.stat(path, follow_symlinks=False)) != current[path]:
                     continue  # The next query will pick up this concurrent edit.
             except (FileNotFoundError, UnicodeDecodeError):
                 continue
         if path in old:
             phrase = '"' + module.replace('"', '""') + '"'
             db.execute("DELETE FROM decl WHERE module MATCH ? AND path = ?", (phrase, path))
+            db.execute("DELETE FROM revision WHERE id = (SELECT rowid FROM file WHERE path=?)", (path,))
             db.execute("DELETE FROM file WHERE path = ?", (path,))
         if path in current:
             db.executemany("INSERT INTO decl VALUES (?,?,?,?,?,?)", rows)
-            db.execute("INSERT INTO file VALUES (?,?)", (path, current[path]))
+            stamp, changed, inode = current[path]
+            row = db.execute("INSERT INTO file VALUES (?,?)", (path, stamp))
+            db.execute("INSERT INTO revision VALUES (?,?,?)", (row.lastrowid, changed, inode))
     db.commit()
+
+
+def snapshot(db, queries, limit, previous=False):
+    with db:
+        db.execute("BEGIN")
+        answers = []
+        for text in queries:
+            rows = search(db, text.strip(), limit, previous)
+            if previous:
+                if not rows:
+                    return None
+                for path in {row[0] for row in rows}:
+                    try:
+                        stamp = version(os.stat(path, follow_symlinks=False))
+                    except FileNotFoundError:
+                        return None
+                    stored = db.execute("""
+                        SELECT stamp, changed, inode FROM file JOIN revision ON revision.id = file.rowid
+                        WHERE path=?
+                    """, (path,)).fetchone()
+                    if stamp != stored:
+                        return None
+            answers.append(rows)
+        return answers
+
+
+def wait_for_scan(guard, requested):
+    # A completed scan that started after this request also covers a genuine
+    # miss. Wait for that result or take over if the scan started too early.
+    deadline = time.monotonic() + 0.4
+    while time.monotonic() < deadline:
+        if requested <= os.fstat(guard.fileno()).st_mtime_ns <= time.time_ns():
+            return False
+        try:
+            fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            time.sleep(0.005)
+    return False
+
+
+def lookup(db, guard, roots, queries, limit):
+    requested = time.time_ns()
+    try:
+        fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        ready = "SELECT 1 FROM sqlite_master WHERE name='revision'"
+        if not db.execute(ready).fetchone():
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            if db.execute(ready).fetchone():
+                return None
+        else:
+            # Serve unchanged hits immediately. A miss may be in the active scan.
+            answers = snapshot(db, queries, limit, previous=True)
+            if answers is not None:
+                return answers
+            if not wait_for_scan(guard, requested):
+                return None
+            # The writer may have passed the edited file before this request.
+            answers = snapshot(db, queries, limit, previous=True)
+            if answers is not None:
+                return answers
+    started = time.time_ns()
+    refresh(db, roots)
+    # Publish the scan start on the existing lock only after SQLite commits.
+    os.utime(guard.fileno(), ns=(started, started))
+    return None
 
 
 parser = argparse.ArgumentParser(prog="lean-find", description=__doc__,
@@ -201,11 +283,11 @@ cache.mkdir(exist_ok=True)
 key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
 db = sqlite3.connect(cache / f"{key}.sqlite3", timeout=30)
 with (cache / f"{key}.lock").open("a") as guard:
-    refresh(db, guard, roots)
-with db:
-    db.execute("BEGIN")
-    for text in queries:
-        if args.batch:
-            print(f"==> {text}")
-        for path, line, header in search(db, text.strip(), args.n):
-            print(f"{os.path.relpath(path, cwd)}:{line}  {header}")
+    answers = lookup(db, guard, roots, queries, args.n)
+if answers is None:
+    answers = snapshot(db, queries, args.n)
+for text, rows in zip(queries, answers):
+    if args.batch:
+        print(f"==> {text}")
+    for path, line, header in rows:
+        print(f"{os.path.relpath(path, cwd)}:{line}  {header}")

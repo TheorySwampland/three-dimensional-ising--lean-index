@@ -22,6 +22,8 @@ Without `ISING_LEAN`, the command looks for the Ising checkout containing the wo
 
 ## Local data
 
-The first query builds a SQLite index under `tmp/` for each checkout. Later queries pick up added, changed and deleted source files, including uncommitted edits. Keep the index on local storage. One process refreshes it while concurrent queries read the last complete snapshot. Repeat a query after a concurrent edit to see the latest version.
+The first query builds a SQLite index under `tmp/` for each checkout. Keep it on local storage. Subsequent scans detect additions, edits, renames and deletions, including uncommitted changes. The scanner compares modification time, status change time and inode, so replacing a file can invalidate its entries even when the editor preserves the modification time.
+
+One process refreshes the index. Other queries can immediately reuse unchanged hits from the last complete snapshot. A miss or a changed hit waits up to 400 ms for the refresh lock, then rechecks the batch. A reader that acquires the lock may also scan if an earlier pass missed the edit. While a write is still in progress, results can lag. Repeat the query after the file settles.
 
 The [library list](config/library.txt) selects the root modules under each `research/<unit>/output/`. Changes apply on the next refresh. The scanner skips explicitly private declarations. Source headers can omit section variables and generated declarations. Check the actual type, imports and proof status in Lean before relying on a result.
