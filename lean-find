@@ -11,7 +11,6 @@ import hashlib
 import os
 import re
 import sqlite3
-from contextlib import suppress
 from glob import iglob
 from pathlib import Path
 
@@ -24,15 +23,17 @@ DECL = re.compile(
 CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 
-def sources(folder, top=False):
+def scan(folder, files, top=False):
     for entry in os.scandir(folder):
         if top and entry.name.removesuffix(".lean") not in LIBS:
             continue
-        with suppress(FileNotFoundError):
+        try:
             if entry.is_dir(follow_symlinks=False):
-                yield from sources(entry.path)
+                scan(entry.path, files)
             elif entry.name.endswith(".lean") and entry.is_file(follow_symlinks=False):
-                yield entry.path, entry.stat().st_mtime_ns
+                files[entry.path] = entry.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
 
 
 def declarations(path, module):
@@ -58,16 +59,24 @@ def refresh(db, guard):
     try:
         fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='decl'").fetchone():
-            fcntl.flock(guard, fcntl.LOCK_SH)
-        return
+        ready = "SELECT 1 FROM sqlite_master WHERE name='decl'"
+        if db.execute(ready).fetchone():
+            return
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        if db.execute(ready).fetchone():
+            return
+    current = {}
+    for root in iglob("research/*/output"):
+        scan(root, current, top=True)
     db.execute("PRAGMA journal_mode = WAL")
     db.execute("BEGIN IMMEDIATE")
     db.execute("CREATE TABLE IF NOT EXISTS file(path PRIMARY KEY, stamp INTEGER)")
     db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS decl USING fts5(
         name, header, module, words, path UNINDEXED, line UNINDEXED)""")
     old = dict(db.execute("SELECT * FROM file"))
-    current = dict(pair for root in iglob("research/*/output") for pair in sources(root, top=True))
+    if old == current:
+        db.commit()
+        return
     for path in old.keys() | current.keys():
         if old.get(path) == current.get(path):
             continue
@@ -80,7 +89,8 @@ def refresh(db, guard):
             except (FileNotFoundError, UnicodeDecodeError):
                 continue
         if path in old:
-            db.execute("DELETE FROM decl WHERE module MATCH ? AND path = ?", (f'"{module}"', path))
+            phrase = '"' + module.replace('"', '""') + '"'
+            db.execute("DELETE FROM decl WHERE module MATCH ? AND path = ?", (phrase, path))
             db.execute("DELETE FROM file WHERE path = ?", (path,))
         if path in current:
             db.executemany("INSERT INTO decl VALUES (?,?,?,?,?,?)", rows)
