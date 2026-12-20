@@ -22,7 +22,7 @@ from pathlib import Path
 
 HOME = Path(__file__).resolve().parents[1]
 DECL = re.compile(
-    r"^(?:@\[.*?\]\s+)*(?:(?:noncomputable|protected|public)\s+)*"
+    r"^(?:@\[.*?\]\s+)*(?:(?:noncomputable|protected|public|nonrec)\s+)*"
     r"(?:theorem|lemma|def|abbrev|structure|class|inductive)\s+([^\s:([{]+)"
 )
 CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
@@ -146,6 +146,10 @@ def qualified_names(path, stamp):
             return {}
     except (FileNotFoundError, UnicodeDecodeError):
         return {}
+    return names_in(lines)
+
+
+def names_in(lines):
     names = {}
     scopes = []
     for line, text in enumerate(lines, 1):
@@ -162,7 +166,7 @@ def qualified_names(path, stamp):
             elif kind == "section":
                 scopes.append(None)
             elif kind == "end" and scopes:
-                count = label.count(".") + 1 if label and scopes[-1] else 1
+                count = label.count(".") + 1 if label else 1
                 del scopes[-count:]
     return names
 
