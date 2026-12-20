@@ -1,10 +1,11 @@
 #!/usr/bin/env -S uv run --offline --no-project --script
-"""Search Ising declarations by qualified name, module or source header.
+"""Search Ising or O(N) declarations by qualified name, module or source header.
 
 Try ./lean-find ward smeared calibration
+    ./lean-find --on IsingI.Gibbs.unique
     ./lean-find StressTensor.IsingIII.TTT.weight
     ./lean-find --batch 'ward smeared' 'weight IsingIII TTT'
-Set ISING_LEAN to select a source checkout, or run inside that checkout.
+Use --on inside the O(N) checkout. Otherwise ISING_LEAN selects the Ising source.
 Results include local edits. Verify types and proofs in Lean.
 """
 
@@ -21,6 +22,7 @@ from glob import iglob
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parents[1]
+project = None
 DECL = re.compile(
     r"^(?:@\[.*?\]\s+)*(?:(?:noncomputable|protected|public|nonrec)\s+)*"
     r"(?:theorem|lemma|def|abbrev|structure|class|inductive)\s+([^\s:([{]+)"
@@ -124,17 +126,17 @@ def source_lines(path):
 
 def declarations(path, module):
     lines = source_lines(path)
-    for i, line in enumerate(lines):
-        match = DECL.match(line)
-        if not match:
-            continue
-        j = i
+    names = names_in(lines) if project else {
+        n: m[1] for n, text in enumerate(lines, 1) if (m := DECL.match(text))
+    }
+    for line, name in names.items():
+        i = j = line - 1
         while ":=" not in lines[j] and not lines[j].endswith("where"):
             if j + 1 == len(lines) or not lines[j + 1].startswith(" "):
                 break
             j += 1
         header = " ".join(" ".join(lines[i:j + 1]).partition(":=")[0].split())
-        yield match[1], header, module, CAMEL.sub(" ", module + " " + header), path, i + 1
+        yield name, header, module, CAMEL.sub(" ", module + " " + header), path, i + 1
 
 
 @lru_cache(maxsize=128)
@@ -173,6 +175,8 @@ def names_in(lines):
 
 def search(db, text, limit, previous=False):
     dotted = re.fullmatch(r"(?:[\w'«»]+\.)+[\w'«»]+[!?]?", text)
+    if project:
+        return project_search(db, text, limit, previous, dotted)
     if dotted:
         goal = text.removeprefix("_root_.")
         leaf = goal.rsplit(".", 1)[-1]
@@ -206,13 +210,43 @@ def search(db, text, limit, previous=False):
     return rows
 
 
+def project_search(db, text, limit, previous, dotted):
+    # A frequent short name such as "comp" occurs in thousands of headers.
+    # Restrict the first pass to names, then use recorded examples to rank ties.
+    if dotted or re.fullmatch(r"[\w'«»]+[!?]?", text):
+        goal = text.removeprefix("_root_.")
+        rows = db.execute("""
+            SELECT path, line, header, name, module FROM decl d
+            WHERE decl MATCH ? AND (name = ? OR (? AND substr(name, -length(?) - 1) = '.' || ?))
+            ORDER BY name = ? DESC,
+                (SELECT count(*) FROM example e WHERE e.module = d.module AND e.name = d.name) DESC,
+                bm25(decl, 10, 3, 0.3, 0.5), path, line LIMIT ?
+        """, (f'name : "{goal}"', goal, not dotted, goal, goal, goal, limit)).fetchall()
+        if rows or previous:
+            return rows
+    terms = [word for word in re.findall(r"\w+", text) if word.strip("_")]
+    query = " ".join(f'"{word}"*' for word in terms)
+    rows = db.execute("""
+        SELECT path, line, header, name, module FROM decl d WHERE decl MATCH ?
+        ORDER BY EXISTS (SELECT 1 FROM example e WHERE e.module = d.module AND e.name = d.name) DESC,
+            bm25(decl, 10, 3, 0.3, 0.5), path, line LIMIT ?
+    """, (query, limit)).fetchall()
+    if dotted and rows:
+        print(f"No exact declaration for {text}. Showing keyword matches.", file=sys.stderr)
+    return rows
+
+
 def refresh(db, roots):
     # An old index has no inode data. Recheck files whose status changed
     # after that database was written, even when a save preserved their mtime.
     last_write = os.stat(db.execute("PRAGMA database_list").fetchone()[2]).st_mtime_ns
     current = {}
-    for root in iglob("research/*/output"):
-        scan(root, current, roots)
+    if project:
+        for folder, libs in project.folders.items():
+            scan(folder, current, libs)
+    else:
+        for root in iglob("research/*/output"):
+            scan(root, current, roots)
     if not current:
         raise SystemExit("No configured Lean sources found. Check ISING_LEAN and config/library.txt.")
     db.execute("PRAGMA journal_mode = WAL")
@@ -225,6 +259,8 @@ def refresh(db, roots):
     old = {p: (m, c, i) for p, m, c, i in db.execute("""
         SELECT path, stamp, changed, inode FROM file LEFT JOIN revision ON file.rowid = revision.id
     """)}
+    if project:
+        project.sync_examples(db, current)
     if old == current:
         db.commit()
         return
@@ -237,7 +273,7 @@ def refresh(db, roots):
             db.execute("INSERT INTO revision SELECT rowid, ?, ? FROM file WHERE path=?",
                        (*current[path][1:], path))
             continue
-        module = path.split("/output/")[1][:-5].replace("/", ".")
+        module = project.module(path) if project else path.split("/output/")[1][:-5].replace("/", ".")
         if path in current:
             try:
                 rows = list(declarations(path, module))
@@ -278,6 +314,9 @@ def snapshot(db, queries, limit, previous=False):
                     """, (path,)).fetchone()
                     if stamp != stored:
                         return None
+            if project:
+                rows = [(path, line, project.describe(db, path, line, header, name, module))
+                        for path, line, header, name, module in rows]
             answers.append(rows)
         return answers
 
@@ -327,6 +366,7 @@ def lookup(db, guard, roots, queries, limit):
 
 parser = argparse.ArgumentParser(prog="lean-find", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("--on", action="store_true", help="search the current O(N) checkout and its local Lake dependencies")
 parser.add_argument("terms", nargs="+", help="a qualified name or word prefixes to match together")
 parser.add_argument("--batch", action="store_true", help="run each quoted argument as a separate query")
 parser.add_argument("-n", type=int, default=6, help="maximum hits per query (default 6)")
@@ -336,21 +376,39 @@ if args.n < 1 or any(not re.search(r"[^\W_]", q) for q in queries):
     parser.error("use a word in each query and a positive result count")
 
 cwd = Path.cwd()
-marker = "research/stress-tensor-lean/output/StressTensor.lean"
-default = HOME.parent.parent / "Lean/three-dimensional-ising--lean"
-local = next((p for p in (cwd, *cwd.parents) if (p / marker).is_file()), default)
-source = Path(os.environ.get("ISING_LEAN", local)).expanduser().resolve()
-if not (source / marker).is_file():
-    parser.error("set ISING_LEAN to your three-dimensional-ising--lean checkout")
-config = HOME / "config/library.txt"
-roots = {line.partition("#")[0].strip() for line in config.read_text(encoding="utf-8").splitlines()}
-roots.discard("")
-if not roots or not all(name.isidentifier() for name in roots):
-    parser.error("config/library.txt must list one Lean root module per line")
+if args.on:
+    if sys.version_info < (3, 11):
+        parser.error("--on needs Python 3.11 or later")
+    sys.dont_write_bytecode = True
+    from on_project import Project
+
+    source = next((p for p in (cwd, *cwd.parents) if (p / "ONModel3D/Definition.lean").is_file()), None)
+    if not source:
+        parser.error("run --on inside the O(N) Lean checkout")
+    try:
+        project = Project(source, HOME / "config/on.toml")
+    except (OSError, ValueError, KeyError) as error:
+        parser.error(f"cannot read the O(N) Lake configuration: {error}")
+    roots = None
+else:
+    marker = "research/stress-tensor-lean/output/StressTensor.lean"
+    default = HOME.parent.parent / "Lean/three-dimensional-ising--lean"
+    local = next((p for p in (cwd, *cwd.parents) if (p / marker).is_file()), default)
+    source = Path(os.environ.get("ISING_LEAN", local)).expanduser().resolve()
+    if not (source / marker).is_file():
+        parser.error("set ISING_LEAN to your three-dimensional-ising--lean checkout")
+    config = HOME / "config/library.txt"
+    roots = {line.partition("#")[0].strip() for line in config.read_text(encoding="utf-8").splitlines()}
+    roots.discard("")
+    if not roots or not all(name.isidentifier() for name in roots):
+        parser.error("config/library.txt must list one Lean root module per line")
 os.chdir(source)
 cache = HOME / "tmp"
 cache.mkdir(exist_ok=True)
-key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
+if project:
+    key = "on-" + hashlib.sha256(os.fsencode(source) + project.identity).hexdigest()[:16]
+else:
+    key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
 db = sqlite3.connect(cache / f"{key}.sqlite3", timeout=30)
 with (cache / f"{key}.lock").open("a") as guard:
     answers = lookup(db, guard, roots, queries, args.n)

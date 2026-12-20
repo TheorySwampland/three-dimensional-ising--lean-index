@@ -1,11 +1,12 @@
 # Repository Guide
 
-本仓维护三维 Ising 的本地 Lean 声明索引。
+本仓维护三维 Ising 的本地 Lean 声明索引，以及 O(N) 工程对本地依赖的检索。
 
 ## Task
 
 * 查询已有声明，见 [Usage](README.md#usage) 和 `./lean-find --help`。实际证明遵守 [Lean 仓库的约定](https://github.com/TheorySwampland/three-dimensional-ising--lean/blob/main/AGENTS.md)。
-* 调整索引范围，改 [library.txt](config/library.txt)。修改查询或增量更新逻辑，改 [lean-find.py](script/lean-find.py)，保留仓根 `./lean-find` 入口。
+* 调整 Ising 开发树范围，改 [library.txt](config/library.txt)。调整 [O(N) 检索](README.md#on) 范围，改 [on.toml](config/on.toml)。
+* 查询和增量更新见 [lean-find.py](script/lean-find.py)，O(N) 的本地依赖解析和引用证据见 [on_project.py](script/on_project.py)。保留仓根 `./lean-find` 入口。
 * 检查并发或失效行为时使用临时样例，覆盖首次建库、写入期间读取和工作树隔离。保留使用中的 `tmp/`，不提交数据库与锁文件。
 
 ## Maintenance

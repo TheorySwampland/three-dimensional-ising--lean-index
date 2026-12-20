@@ -1,0 +1,9 @@
+# Root libraries in the O(N) project and its resolved Lake dependencies.
+project = ["ONModel3D", "MaximalCorrelation"]
+three_dimensional_ising_model_lean = [
+  "IsingI", "UniqueCFT", "StressTensor", "ConstructiveQFT", "NonzeroQFT",
+  "NonGaussianQFT", "PositiveFourth", "AtlasTangent",
+]
+three_dimensional_ising_model = ["QFTInfra", "QFTModel"]
+mathlib = ["Mathlib"]
+GaussianField = ["SchwartzNuclear"]

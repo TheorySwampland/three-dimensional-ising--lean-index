@@ -1,5 +1,6 @@
 # One root module per line, relative to each research/<unit>/output/.
 # Each name selects Name.lean and the Name/ subtree.
+# The separate --on scope is configured in on.toml.
 AtlasTangent
 IsingI
 NonGaussianQFT
