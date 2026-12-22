@@ -14,4 +14,4 @@
 * 调整导航或流程，读 [Principle](metaflow/seed/principle.md) 和 [Workflow Design](metaflow/seed/workflow-design.md)。
 * 修改文档，读 [Document Writing](metaflow/seed/document-writing.md)。修改脚本或配置，读 [Script Design](metaflow/seed/script-design.md)。Python 用 `uv run`。
 * [Seed](metaflow/seed/README.md) 由 RepositorySeed 分发。保留原文，仓库特有的元流程写在 `metaflow/`。
-* 只提交自己的改动，按可核查的阶段分批提交。私有账号、调度信息和本机绝对路径留在本地，推送与发布须经 Owner 授权。
+* 只提交自己的改动，按可核查的阶段分批提交。私有账号、调度信息和本机绝对路径留在本地，发布须经 Owner 授权。
