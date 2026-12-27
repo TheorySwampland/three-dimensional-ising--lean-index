@@ -1,11 +1,13 @@
 #!/usr/bin/env -S uv run --offline --no-project --script
-"""Search Ising or O(N) declarations by qualified name, module or source header.
+"""Search local Lean declarations by qualified name, module or source header.
 
 Try ./lean-find ward smeared calibration
     ./lean-find --on IsingI.Gibbs.unique
+    ./lean-find --project libraries.toml Continuous.comp
     ./lean-find StressTensor.IsingIII.TTT.weight
     ./lean-find --batch 'ward smeared' 'weight IsingIII TTT'
-Use --on inside the O(N) checkout. Otherwise ISING_LEAN selects the Ising source.
+Use --on in the O(N) checkout or --project with a library selection in a Lake project.
+Otherwise ISING_LEAN selects the Ising source.
 Results include local edits. Verify types and proofs in Lean.
 """
 
@@ -27,6 +29,7 @@ DECL = re.compile(
     r"^(?:@\[.*?\]\s+)*(?:(?:noncomputable|protected|public|nonrec)\s+)*"
     r"(?:theorem|lemma|def|abbrev|structure|class|inductive)\s+([^\s:([{]+)"
 )
+AXIOM = re.compile(r"^(?:@\[.*?\]\s+)*(?:(?:protected|public)\s+)*axiom\s+([^\s:([{]+)")
 CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 SCOPE = re.compile(
     r"(?:@\[.*?\]\s+)*(?:(?:noncomputable|public|private|meta)\s+)*"
@@ -155,7 +158,7 @@ def names_in(lines):
     names = {}
     scopes = []
     for line, text in enumerate(lines, 1):
-        if match := DECL.match(text):
+        if match := DECL.match(text) or (args.selection and AXIOM.match(text)):
             name = match[1]
             if name.startswith("_root_."):
                 names[line] = name.removeprefix("_root_.")
@@ -248,6 +251,8 @@ def refresh(db, roots):
         for root in iglob("research/*/output"):
             scan(root, current, roots)
     if not current:
+        if project:
+            raise SystemExit("No local Lean sources found for the selected libraries.")
         raise SystemExit("No configured Lean sources found. Check ISING_LEAN and config/library.txt.")
     db.execute("PRAGMA journal_mode = WAL")
     db.execute("BEGIN IMMEDIATE")
@@ -294,6 +299,16 @@ def refresh(db, roots):
     db.commit()
 
 
+def describe(db, path, line, header, name, module):
+    # A matching artifact or example never turns a statement or axiom into a proof.
+    if args.selection:
+        if AXIOM.match(header):
+            return f"[axiom] {name} (module {module})  {header}"
+        if module.split(".")[-1] == "Challenge":
+            return f"[statement] {name} (module {module})  {header}"
+    return project.describe(db, path, line, header, name, module)
+
+
 def snapshot(db, queries, limit, previous=False):
     with db:
         db.execute("BEGIN")
@@ -315,7 +330,7 @@ def snapshot(db, queries, limit, previous=False):
                     if stamp != stored:
                         return None
             if project:
-                rows = [(path, line, project.describe(db, path, line, header, name, module))
+                rows = [(path, line, describe(db, path, line, header, name, module))
                         for path, line, header, name, module in rows]
             answers.append(rows)
         return answers
@@ -366,7 +381,10 @@ def lookup(db, guard, roots, queries, limit):
 
 parser = argparse.ArgumentParser(prog="lean-find", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-parser.add_argument("--on", action="store_true", help="search the current O(N) checkout and its local Lake dependencies")
+scopes = parser.add_mutually_exclusive_group()
+scopes.add_argument("--on", action="store_true", help="search the current O(N) checkout and its local Lake dependencies")
+scopes.add_argument("--project", dest="selection", type=Path, metavar="CONFIG",
+                    help="search libraries listed in a TOML file using the nearest Lake manifest")
 parser.add_argument("terms", nargs="+", help="a qualified name or word prefixes to match together")
 parser.add_argument("--batch", action="store_true", help="run each quoted argument as a separate query")
 parser.add_argument("-n", type=int, default=6, help="maximum hits per query (default 6)")
@@ -376,19 +394,27 @@ if args.n < 1 or any(not re.search(r"[^\W_]", q) for q in queries):
     parser.error("use a word in each query and a positive result count")
 
 cwd = Path.cwd()
-if args.on:
+if args.on or args.selection:
+    scope = "on" if args.on else "project"
     if sys.version_info < (3, 11):
-        parser.error("--on needs Python 3.11 or later")
+        parser.error(f"--{scope} needs Python 3.11 or later")
     sys.dont_write_bytecode = True
     from on_project import Project
 
-    source = next((p for p in (cwd, *cwd.parents) if (p / "ONModel3D/Definition.lean").is_file()), None)
-    if not source:
-        parser.error("run --on inside the O(N) Lean checkout")
+    if args.on:
+        source = next((p for p in (cwd, *cwd.parents) if (p / "ONModel3D/Definition.lean").is_file()), None)
+        if not source:
+            parser.error("run --on inside the O(N) Lean checkout")
+        config = HOME / "config/on.toml"
+    else:
+        source = next((p for p in (cwd, *cwd.parents) if (p / "lake-manifest.json").is_file()), None)
+        if not source:
+            parser.error("run --project inside a Lake project with lake-manifest.json")
+        config = args.selection.expanduser()
     try:
-        project = Project(source, HOME / "config/on.toml")
+        project = Project(source, config)
     except (OSError, ValueError, KeyError) as error:
-        parser.error(f"cannot read the O(N) Lake configuration: {error}")
+        parser.error(f"cannot read the Lake project or library selection: {error}")
     roots = None
 else:
     marker = "research/stress-tensor-lean/output/StressTensor.lean"
@@ -406,7 +432,7 @@ os.chdir(source)
 cache = HOME / "tmp"
 cache.mkdir(exist_ok=True)
 if project:
-    key = "on-" + hashlib.sha256(os.fsencode(source) + project.identity).hexdigest()[:16]
+    key = scope + "-" + hashlib.sha256(os.fsencode(source) + project.identity).hexdigest()[:16]
 else:
     key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
 db = sqlite3.connect(cache / f"{key}.sqlite3", timeout=30)

@@ -29,19 +29,42 @@ From the root of the O(N) Lean checkout, use `--on` to search the project and it
   IsingI.Gibbs.unique 'phaseDiagram classification' Continuous.comp
 ```
 
-The [library selection](config/on.toml) includes the phase diagram, spin field, staged maximal correlation estimate, Ising proof and statement packages, Mathlib and SchwartzNuclear. The command reads the local Lake manifest, path overrides and TOML source directories. It reports missing libraries and never fetches packages or builds Lean files. Without `--on` the original Ising development search still applies.
+The [library selection](config/on.toml) includes the phase diagram, spin field, staged maximal correlation estimate, Ising proof and statement packages, Mathlib and SchwartzNuclear.
 
-Results include the qualified name, suggested import and the strongest available evidence.
+## Lake project
+
+To search another local project, pass `--project CONFIG` from its root or a subdirectory. This mode uses Python 3.11+ and the nearest `lake-manifest.json`. The TOML file can live outside the checkout. A relative path is resolved from the directory where you run the command.
+
+The key `project` selects the current package. Other keys name packages in the manifest. Each array lists root modules to index, including their submodules. A project with a library named `Example` and a Mathlib dependency could use the following `libraries.toml`.
+
+```toml
+project = ["Example"]
+mathlib = ["Mathlib"]
+```
+
+With `INDEX` set to the path of this index checkout, run the query from the project.
+
+```sh
+"$INDEX/lean-find" --project libraries.toml --batch -n 3 Example.myLemma Continuous.comp
+```
+
+Both `--project` and `--on` resolve local paths, package overrides and library `srcDir` entries in `lakefile.toml`. They report missing libraries and never fetch packages or build Lean files. Omit both options for the Ising development search.
+
+## Evidence
+
+Results from `--project` and `--on` include the qualified name, module and an evidence label.
 
 | Label | Evidence |
 | --- | --- |
 | `source` | A source header was found. Its build is missing, older or unconfirmed. |
 | `built` | The module has an existing `.olean` and a matching `.ilean` declaration at this line. |
-| `used MODULE:LINE` | Lean also recorded a reference to that name from this defining module in a built O(N) file. |
+| `used MODULE:LINE` | A built module in the current project contains a recorded reference to the declaration from its defining module. |
+| `axiom` | In `--project` mode, the declaration is an explicit axiom. |
+| `statement` | In `--project` mode, the module's final component is `Challenge`. Explicit axioms retain the `axiom` label. |
 
-A single name looks for exact matches before falling back to keywords. For short names, references in more O(N) modules help break ties. Keyword results favor declarations used by the project. The index describes the files installed locally and does not check their Git revisions. Neither an artifact nor a prior reference guarantees availability in your own imports. Run `#check @Qualified.name` in that context.
+A single name looks for exact matches before falling back to keywords. For short names, references in more project modules help break ties. Keyword results favor declarations used by the project. The labels describe local files and recorded uses. They do not certify proofs or verify Git revisions. Check availability with `#check @Qualified.name` in your own imports.
 
-This mode uses a separate local cache for each checkout and dependency layout. The first search indexes the selected sources. Later searches also detect newly built O(N) references. No query history is collected.
+Each project mode uses a separate local cache for each checkout and resolved library layout. The first search indexes the selected sources. Later searches also detect newly built project references. No query history is collected.
 
 ## Local data
 

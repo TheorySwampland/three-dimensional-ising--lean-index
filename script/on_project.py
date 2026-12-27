@@ -1,4 +1,4 @@
-"""Resolve local O(N) libraries and show cross-module uses recorded by Lean."""
+"""Resolve local Lake libraries and show cross-module uses recorded by Lean."""
 
 import json
 import os
@@ -49,7 +49,12 @@ class Project:
         packages = packages_at(root, manifest)
         self.folders = {}
         self.build = {}
+        self.project_libs = set()
         for package, libraries in tomllib.loads(config.read_text()).items():
+            if not isinstance(libraries, list) or not all(
+                isinstance(lib, str) and lib and "/" not in lib and "." not in lib for lib in libraries
+            ):
+                raise ValueError(f"{package} must list Lean root modules, e.g. [\"MyLib\"]")
             base = packages.get(package)
             if not base or not base.is_dir():
                 print(f"Missing local Lake package: {package}", file=sys.stderr)
@@ -64,8 +69,9 @@ class Project:
                     continue
                 self.folders.setdefault(os.path.relpath(folder, root), set()).add(lib)
                 self.build[lib] = base / ".lake/build/lib/lean"
+                if package == "project":
+                    self.project_libs.add(lib)
         self.prefixes = sorted((s + "/" for s in self.folders), key=len, reverse=True)
-        self.project_prefix = "./ONModel3D/"
         layout = {k: sorted(v) for k, v in self.folders.items()}
         self.identity = json.dumps([manifest, layout], sort_keys=True).encode()
 
@@ -108,7 +114,7 @@ class Project:
         db.execute("CREATE INDEX IF NOT EXISTS example_path ON example(path)")
         old = dict(db.execute("SELECT * FROM consumer"))
         for source, stamp in current.items():
-            if not source.startswith(self.project_prefix):
+            if self.module(source).partition(".")[0] not in self.project_libs:
                 continue
             state = self.consumer_stamp(source, stamp)
             if not state:
