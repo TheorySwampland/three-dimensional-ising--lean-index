@@ -21,6 +21,7 @@ import sys
 import time
 from functools import lru_cache
 from glob import iglob
+from itertools import chain
 from pathlib import Path
 
 HOME = Path(__file__).resolve().parents[1]
@@ -261,18 +262,19 @@ def refresh(db, roots):
         name, header, module, words, path UNINDEXED, line UNINDEXED)""")
     # Keep the original file and FTS tables usable during a rolling update.
     db.execute("CREATE TABLE IF NOT EXISTS revision(id INTEGER PRIMARY KEY, changed INTEGER, inode INTEGER)")
-    old = {p: (m, c, i) for p, m, c, i in db.execute("""
-        SELECT path, stamp, changed, inode FROM file LEFT JOIN revision ON file.rowid = revision.id
-    """)}
     if project:
         project.sync_examples(db, current)
-    if old == current:
-        db.commit()
-        return
-    for path in old.keys() | current.keys():
-        if old.get(path) == current.get(path):
-            continue
-        if (path in old and path in current and old[path] == (current[path][0], None, None)
+    # Keep one source inventory. Only edits and removals need the old stamps.
+    old = {}
+    for path, m, c, i in db.execute("""
+        SELECT path, stamp, changed, inode FROM file LEFT JOIN revision ON file.rowid = revision.id
+    """):
+        if current.get(path) == (m, c, i):
+            del current[path]
+        else:
+            old[path] = (m, c, i)
+    for path in chain(current, (p for p in old if p not in current)):
+        if (path in current and old.get(path) == (current[path][0], None, None)
                 and current[path][1] < last_write):
             # Seed identity for unchanged legacy rows without re-indexing declarations.
             db.execute("INSERT INTO revision SELECT rowid, ?, ? FROM file WHERE path=?",
@@ -315,20 +317,27 @@ def snapshot(db, queries, limit, previous=False):
         answers = []
         for text in queries:
             rows = search(db, text.strip(), limit, previous)
-            if previous:
-                if not rows:
+            if previous or args.cached:
+                if previous and not rows:
                     return None
+                stale = set()
                 for path in {row[0] for row in rows}:
                     try:
                         stamp = version(os.stat(path, follow_symlinks=False))
                     except FileNotFoundError:
-                        return None
+                        stale.add(path)
+                        continue
                     stored = db.execute("""
                         SELECT stamp, changed, inode FROM file JOIN revision ON revision.id = file.rowid
                         WHERE path=?
                     """, (path,)).fetchone()
                     if stamp != stored:
+                        stale.add(path)
+                if stale:
+                    if previous:
                         return None
+                    rows = [row for row in rows if row[0] not in stale]
+                    print("Omitted stale hits. Run without --cached to refresh.", file=sys.stderr)
             if project:
                 rows = [(path, line, describe(db, path, line, header, name, module))
                         for path, line, header, name, module in rows]
@@ -387,11 +396,15 @@ scopes.add_argument("--project", dest="selection", type=Path, metavar="CONFIG",
                     help="search libraries listed in a TOML file using the nearest Lake manifest")
 parser.add_argument("terms", nargs="+", help="a qualified name or word prefixes to match together")
 parser.add_argument("--batch", action="store_true", help="run each quoted argument as a separate query")
+parser.add_argument("--cached", action="store_true",
+                    help="use a committed project index without refreshing it, omitting changed hits")
 parser.add_argument("-n", type=int, default=6, help="maximum hits per query (default 6)")
 args = parser.parse_args()
 queries = args.terms if args.batch else [" ".join(args.terms)]
 if args.n < 1 or any(not re.search(r"[^\W_]", q) for q in queries):
     parser.error("use a word in each query and a positive result count")
+if args.cached and not (args.on or args.selection):
+    parser.error("--cached needs --on or --project")
 
 cwd = Path.cwd()
 if args.on or args.selection:
@@ -399,6 +412,9 @@ if args.on or args.selection:
     if sys.version_info < (3, 11):
         parser.error(f"--{scope} needs Python 3.11 or later")
     sys.dont_write_bytecode = True
+    from memory_guard import guard_project
+
+    guard_project()
     from on_project import Project
 
     if args.on:
@@ -430,16 +446,33 @@ else:
         parser.error("config/library.txt must list one Lean root module per line")
 os.chdir(source)
 cache = HOME / "tmp"
-cache.mkdir(exist_ok=True)
+if not args.cached:
+    cache.mkdir(exist_ok=True)
 if project:
     key = scope + "-" + hashlib.sha256(os.fsencode(source) + project.identity).hexdigest()[:16]
 else:
     key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
-db = sqlite3.connect(cache / f"{key}.sqlite3", timeout=30)
-with (cache / f"{key}.lock").open("a") as guard:
-    answers = lookup(db, guard, roots, queries, args.n)
-if answers is None:
-    answers = snapshot(db, queries, args.n)
+database = cache / f"{key}.sqlite3"
+if args.cached and not database.is_file():
+    parser.error("no project index yet; run without --cached first")
+try:
+    db = (sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)
+          if args.cached else sqlite3.connect(database, timeout=30))
+    if project:
+        db.execute("PRAGMA hard_heap_limit=67108864")
+    answers = None
+    if args.cached:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='revision'").fetchone():
+            parser.error("no committed project index yet; run without --cached first")
+    else:
+        with (cache / f"{key}.lock").open("a") as guard:
+            answers = lookup(db, guard, roots, queries, args.n)
+    if answers is None:
+        answers = snapshot(db, queries, args.n)
+except MemoryError:
+    raise SystemExit("lean-find: memory budget exhausted. Narrow the search or try --cached.") from None
+except sqlite3.Error as error:
+    raise SystemExit(f"lean-find: {error}") from None
 for text, rows in zip(queries, answers):
     if args.batch:
         print(f"==> {text}")

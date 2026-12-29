@@ -3,6 +3,8 @@
 import json
 import os
 import sys
+from itertools import groupby
+from pathlib import Path
 
 
 def packages_at(root, manifest):
@@ -27,7 +29,8 @@ def references(data, libraries):
     refs = data.get("references", [])
     if not isinstance(refs, list):
         return
-    for key, info in zip(refs[::2], refs[1::2]):
+    items = iter(refs)
+    for key, info in zip(items, items):
         if not isinstance(key, list) or len(key) != 3 or key[0] != 0:
             continue
         module, name = key[1:]
@@ -92,19 +95,45 @@ class Project:
             if (not obj.st_size or min(info.st_mtime_ns, obj.st_mtime_ns) < src.st_mtime_ns
                     or min(info.st_ctime_ns, obj.st_ctime_ns) < src.st_ctime_ns):
                 return None
-            data = json.loads(index.read_bytes())
+            # Evidence is optional. Never read an unbounded or growing build file.
+            if not 0 < info.st_size <= 8 * 1024 * 1024:
+                return None
+            with index.open("rb") as stream:
+                raw = stream.read(info.st_size + 1)
+            if len(raw) != info.st_size:
+                return None
+            data = json.loads(raw)
             if isinstance(data, dict) and data.get("module") == module:
                 return data, obj.st_mtime_ns
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             pass
         return None
 
-    def consumer_stamp(self, source, stamp):
-        ip = self.artifact(self.module(source))
+    @staticmethod
+    def consumer_stamp(index, stamp, directory=None):
         try:
-            return repr((stamp, ip.stat().st_ctime_ns, ip.with_suffix(".olean").stat().st_ctime_ns))
+            return repr((stamp, os.stat(index, dir_fd=directory).st_ctime_ns,
+                         os.stat(index.with_suffix(".olean"), dir_fd=directory).st_ctime_ns))
         except OSError:
             return None
+
+    def consumers(self, current):
+        """Read each run of adjacent build files relative to one directory handle."""
+        candidates = ((self.artifact(module), source, stamp)
+                      for source, stamp in current.items()
+                      if (module := self.module(source)).partition(".")[0] in self.project_libs)
+        for folder, group in groupby(candidates, key=lambda row: row[0].parent):
+            try:
+                directory = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            except OSError:
+                continue
+            try:
+                for index, source, stamp in group:
+                    state = self.consumer_stamp(Path(index.name), stamp, directory)
+                    if state:
+                        yield source, stamp, state
+            finally:
+                os.close(directory)
 
     def sync_examples(self, db, current):
         """Update examples when a consumer changes or its build finishes later."""
@@ -113,22 +142,19 @@ class Project:
             PRIMARY KEY(module,name,path)) WITHOUT ROWID""")
         db.execute("CREATE INDEX IF NOT EXISTS example_path ON example(path)")
         old = dict(db.execute("SELECT * FROM consumer"))
-        for source, stamp in current.items():
-            if self.module(source).partition(".")[0] not in self.project_libs:
-                continue
-            state = self.consumer_stamp(source, stamp)
-            if not state:
-                continue
+        for source, stamp, state in self.consumers(current):
             if old.get(source) == state:
                 del old[source]
                 continue
-            record = self.record(self.module(source), source)
-            if not record:
+            module = self.module(source)
+            record = self.record(module, source)
+            if not record or self.consumer_stamp(self.artifact(module), stamp) != state:
                 continue
             data, _ = record
             db.execute("DELETE FROM example WHERE path=?", (source,))
             uses = ((module, name, source, line) for module, name, line in references(data, self.build))
             db.executemany("INSERT OR IGNORE INTO example VALUES (?,?,?,?)", uses)
+            del record, data
             db.execute("INSERT OR REPLACE INTO consumer VALUES (?,?)", (source, state))
             old.pop(source, None)
         for source in old:
@@ -153,7 +179,8 @@ class Project:
                     continue
             except OSError:
                 continue
-            if self.consumer_stamp(path, (info.st_mtime_ns, info.st_ctime_ns, info.st_ino)) == state:
+            stamp = info.st_mtime_ns, info.st_ctime_ns, info.st_ino
+            if self.consumer_stamp(self.artifact(self.module(path)), stamp) == state:
                 return f"used {self.module(path)}:{at}"
         return "built"
 

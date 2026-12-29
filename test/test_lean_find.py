@@ -1,0 +1,142 @@
+"""Exercise the CLI against disposable Lake layouts and independent SQLite caches."""
+
+import fcntl
+import json
+import os
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+class ProjectTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.index = self.root / "index"
+        shutil.copytree(ROOT / "script", self.index / "script")
+        write(self.index / "config/on.toml", 'project = ["ONModel3D"]\nmathlib = ["Mathlib"]')
+        self.command = [sys.executable, "-B", str(self.index / "script/lean-find.py"), "--on"]
+        self.work = self.root / "project"
+        package = {"type": "path", "name": "mathlib", "dir": "lib"}
+        write(self.work / "lake-manifest.json", json.dumps({"packages": [package]}))
+        self.source = write(self.work / "ONModel3D/Definition.lean", "theorem first : True := trivial")
+        write(self.work / "lib/Mathlib/Base.lean", "namespace Continuous\nlemma comp : True := trivial")
+        self.build = self.work / ".lake/build/lib/lean/ONModel3D/Definition"
+
+    def query(self, *args, cwd=None, success=True):
+        p = subprocess.run(self.command + list(args), cwd=cwd or self.work, text=True,
+                           capture_output=True, timeout=10)
+        self.assertEqual(p.returncode == 0, success, p.stderr)
+        return p
+
+    def database(self):
+        db, = (self.index / "tmp").glob("on-*.sqlite3")
+        return db
+
+    def test_initial_refresh_and_worktree(self):
+        self.query("--cached", "first", success=False)
+        self.assertFalse((self.index / "tmp").exists())
+        processes = [subprocess.Popen(self.command + ["first"], cwd=self.work,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(4)]
+        for p in processes:
+            out, err = p.communicate(timeout=10)
+            self.assertEqual(p.returncode, 0, err)
+            self.assertIn(b"theorem first", out)
+        other = self.root / "second"
+        shutil.copytree(self.work, other)
+        write(other / "ONModel3D/Definition.lean", "def second := 0")
+        self.query("--cached", "first", cwd=other, success=False)
+        self.assertIn("def second", self.query("second", cwd=other).stdout)
+        self.assertIn("theorem first", self.query("--cached", "first").stdout)
+
+    def test_edit_rename_and_remove(self):
+        self.query("first")
+        stamp = self.source.stat().st_mtime_ns
+        new = write(self.source.with_suffix(".new"), "theorem next : True := trivial")
+        os.utime(new, ns=(stamp, stamp))
+        new.replace(self.source)
+        stale = self.query("--cached", "first")
+        self.assertFalse(stale.stdout)
+        self.assertIn("stale", stale.stderr)
+        fresh = self.query("--batch", "first", "next")
+        self.assertIn("theorem next", fresh.stdout)
+        self.assertNotIn("theorem first", fresh.stdout)
+        a = write(self.work / "ONModel3D/Extra.lean", "def distinctName := 0")
+        self.assertIn("Extra.lean", self.query("distinctName").stdout)
+        b = a.rename(a.with_name("Moved.lean"))
+        self.assertIn("Moved.lean", self.query("distinctName").stdout)
+        b.unlink()
+        self.assertFalse(self.query("distinctName").stdout)
+
+    def test_build_and_revoke_evidence(self):
+        def status():
+            return self.query("Continuous.comp").stdout
+
+        self.assertIn("[source]", status())
+        base = self.work / "lib/.lake/build/lib/lean/Mathlib/Base"
+        write(base.with_suffix(".olean"), "object")
+        record = {"module": "Mathlib.Base", "decls": {"Continuous.comp": [0, 0, 0, 0, 1]}}
+        write(base.with_suffix(".ilean"), json.dumps(record))
+        self.assertIn("[built]", status())
+        write(self.build.with_suffix(".olean"), "object")
+        refs = [[0, "Mathlib.Base", "Continuous.comp"], {"usages": [[2, 0]]}]
+        index = write(self.build.with_suffix(".ilean"),
+                      json.dumps({"module": "ONModel3D.Definition", "references": refs}))
+        self.assertIn("[used ONModel3D.Definition:3]", status())
+        index.write_text("{")
+        self.assertIn("[built]", status())
+        with closing(sqlite3.connect(self.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM example").fetchone(), (0,))
+        with base.with_suffix(".ilean").open("r+b") as f:
+            f.truncate(9 * 1024**2)
+        self.assertIn("[source]", status())
+
+    def test_read_during_write(self):
+        self.query("first")
+        path = self.database()
+        with closing(sqlite3.connect(path)) as db, path.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM decl")
+            for mode in (["--cached"], []):
+                self.assertIn("theorem first", self.query(*mode, "first").stdout)
+            db.rollback()
+
+    @unittest.skipUnless(sys.platform == "darwin", "Darwin footprint guard")
+    def test_guard_aborts_only_the_writer(self):
+        self.query("first")
+        path = self.database()
+        program = """
+import sqlite3, sys, time
+from memory_guard import supervise
+supervise(32)
+db = sqlite3.connect(sys.argv[1])
+db.execute('BEGIN IMMEDIATE')
+db.execute('DELETE FROM decl')
+pad = bytearray(36 * 1024**2)
+time.sleep(1)
+db.commit()
+"""
+        p = subprocess.run([sys.executable, "-B", "-c", program, str(path)], cwd=self.index / "script",
+                           timeout=5, capture_output=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn(b"memory exceeded", p.stderr)
+        self.assertIn("theorem first", self.query("--cached", "first").stdout)
+        self.assertIn("theorem first", self.query("first").stdout)
+        with closing(sqlite3.connect(path)) as db:
+            self.assertEqual(db.execute("PRAGMA quick_check").fetchone(), ("ok",))

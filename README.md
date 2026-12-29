@@ -31,6 +31,15 @@ From the root of the O(N) Lean checkout, use `--on` to search the project and it
 
 The [library selection](config/on.toml) includes the phase diagram, spin field, staged maximal correlation estimate, Ising proof and statement packages, Mathlib and SchwartzNuclear.
 
+For a busy checkout, let one caller refresh the index with the command above. Other callers can search the last committed snapshot without scanning the tree or taking the refresh lock.
+
+```sh
+../../Data/three-dimensional-ising--lean-index/lean-find --on --cached --batch \
+  'Equator.Rigid.Special.Axis.support' 'Reheat.Axis.line_action'
+```
+
+`--cached` also works with `--project`. It opens the existing database read-only, checks the files behind the top hits and omits changed or deleted hits with a warning. The limit applies before this check. New declarations, renames and new references need a refresh. On a miss, repeat the batch without `--cached` after the writer finishes. An empty checkout cache gives an explicit error.
+
 ## Lake project
 
 To search another local project, pass `--project CONFIG` from its root or a subdirectory. This mode uses Python 3.11+ and the nearest `lake-manifest.json`. The TOML file can live outside the checkout. A relative path is resolved from the directory where you run the command.
@@ -66,10 +75,18 @@ A single name looks for exact matches before falling back to keywords. For short
 
 Each project mode uses a separate local cache for each checkout and resolved library layout. The first search indexes the selected sources. Later searches also detect newly built project references. No query history is collected.
 
+Project searches read at most 8 MiB per `.ilean` file plus one byte to detect growth. Larger or incomplete files contribute no build evidence. Source headers remain searchable.
+
 ## Local data
 
 The first query builds a SQLite index under `tmp/` for each checkout. Keep it on local storage. Subsequent scans detect additions, edits, renames and deletions, including uncommitted changes. The scanner compares modification time, status change time and inode, so replacing a file can invalidate its entries even when the editor preserves the modification time. On macOS it reads these attributes in batches where supported. Other filesystems use the standard directory scan.
 
 One process refreshes the index. Other queries can immediately reuse unchanged hits from the last complete snapshot. A miss or a changed hit waits up to 400 ms for the refresh lock, then rechecks the batch. A reader that acquires the lock may also scan if an earlier pass missed the edit. While a write is still in progress, results can lag. Repeat the query after the file settles.
 
+For Lake projects, SQLite has a 64 MiB heap limit where supported. On macOS a supervisor samples the search process's physical footprint every 25 ms and stops it if it exceeds 192 MiB. A short spike can exceed this threshold between samples. Linux limits the address space to 384 MiB or the existing soft limit if lower. An interrupted write leaves the previous committed snapshot available. Keep the database and its WAL files together.
+
 The [library list](config/library.txt) selects the root modules under each `research/<unit>/output/`. Changes apply on the next refresh. The scanner skips explicitly private declarations. Source headers can omit section variables and generated declarations. Check the actual type, imports and proof status in Lean before relying on a result.
+
+## Verification
+
+Run `uv run --offline --no-project python -B -m unittest discover -s test` in this repository. The tests create temporary projects, build artifacts and caches. They cover concurrent creation, reads during writes, incremental changes, worktree isolation and recovery after a macOS memory stop.
