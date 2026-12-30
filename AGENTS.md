@@ -1,22 +1,22 @@
 # Repository Guide
 
-本仓维护三维 Ising 的本地 Lean 声明索引，支持检索 O(N) 等 Lake 工程及其本地依赖。
+Local index of the Lean declarations of the three-dimensional Ising model, with search over O(N) and other Lake projects and their local dependencies.
 
 ## Workflow
 
-* 编写或修改任何文档，读 [Document Writing](metaflow/seed/document-writing.md)。
+* Writing or changing any document: [Document Writing](metaflow/seed/document-writing.md).
 
-* 设计或演化任何流程，读 [Meta Workflow](metaflow/README.md)。
+* Designing or evolving any workflow: [Meta Workflow](metaflow/README.md).
 
-* 查询已有声明，见 [Usage](README.md#usage) 和 `./lean-find --help`。实际证明遵守 [Lean 仓库的约定](https://github.com/TheorySwampland/three-dimensional-ising--lean/blob/main/AGENTS.md)。
-* 调整 Ising 开发树范围，改 [library.txt](config/library.txt)。调整 [O(N) 检索](README.md#on) 范围，改 [on.toml](config/on.toml)。其他工程的库选择见 [Lake project](README.md#lake-project)。
-* 查询和增量更新见 [lean-find.py](script/lean-find.py)，本地依赖解析和引用证据见 [on_project.py](script/on_project.py)。保留仓根 `./lean-find` 入口。
-* 检查并发或失效行为时使用临时样例，覆盖首次建库、写入期间读取和工作树隔离。保留使用中的 `tmp/`，不提交数据库与锁文件。
+* Querying existing declarations: [Usage](README.md#usage) and `./lean-find --help`. Actual proofs follow the [conventions of the Lean repository](https://github.com/TheorySwampland/three-dimensional-ising--lean/blob/main/AGENTS.md).
+* Changing the scope of the Ising development tree: [library.txt](config/library.txt). Changing the scope of [O(N) search](README.md#on): [on.toml](config/on.toml). Choosing libraries of other projects: [Lake project](README.md#lake-project).
+* Querying and incremental updates: [lean-find.py](script/lean-find.py). Resolving local dependencies and reference evidence: [on_project.py](script/on_project.py). Keep the `./lean-find` entry at the repository root.
+* Checking concurrency or staleness: use temporary samples that cover the first build, reads during writes and worktree isolation. Keep `tmp/` while in use, and do not commit the database or lock files.
 
 ## Maintenance
 
-* [Seed](metaflow/seed/README.md) 由 RepositorySeed 分发。保留原文，仓库特有的元流程写在 `metaflow/`。
-* 只提交自己的改动，按可核查的阶段分批提交。私有账号、调度信息和本机绝对路径留在本地，发布须经 Owner 授权。
+* [Seed](metaflow/seed/README.md) is distributed by RepositorySeed. Keep it verbatim, and write repository-specific metaflow in `metaflow/`.
+* Commit only the changes of the task, in batches at verifiable stages. Keep private accounts, scheduling information and absolute local paths local. Publishing requires authorization from Owner.
 
 ## Convention
 
