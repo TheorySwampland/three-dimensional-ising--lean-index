@@ -40,6 +40,10 @@ For a busy checkout, let one caller refresh the index with the command above. Ot
 
 `--cached` also works with `--project`. It opens the existing database read-only, checks the files behind the top hits and omits changed or deleted hits with a warning. The limit applies to the remaining valid hits. A stale result at the top of the list cannot hide a valid result below it. New declarations, renames and new references need a refresh. On a miss, check the current source with `rg` or ask the writer to refresh. Other callers should keep using `--cached`. An empty checkout cache gives an explicit error.
 
+For frequent updates, the writer can add `--changed-only` to `--on` or `--project`. For example, run `lean-find --on --changed-only --batch Continuous.comp List.sum_replicate`. The first refresh sets up the cache. Later runs scan all selected sources for changes, check pending builds and revisit build directories modified since the previous scan began. This detects atomic installation of rebuilt files even when the source is unchanged.
+
+Use a regular refresh after dependency changes or if the compiler rewrites existing build files in place. An in-place rewrite can leave the directory timestamp unchanged. In that case `--changed-only` may miss new uses until a regular refresh. The reader checks evidence against the current files in either mode. `--changed-only` and `--cached` are mutually exclusive.
+
 ## Lake project
 
 To search another local project, pass `--project CONFIG` from its root or a subdirectory. This mode uses Python 3.11+ and the nearest `lake-manifest.json`. The TOML file can live outside the checkout. A relative path is resolved from the directory where you run the command.
@@ -96,4 +100,4 @@ The [library list](config/library.txt) selects the root modules under each `rese
 
 ## Verification
 
-Run `uv run --offline --no-project python -B -m unittest discover -s test` in this repository. The tests create temporary projects, build artifacts and caches. They cover concurrent creation, reads during writes, incremental changes, alias migration, namespace suffixes, generated names, stale references, worktree isolation and recovery after a macOS memory stop.
+Run `uv run --offline --no-project python -B -m unittest discover -s test` in this repository. The tests create temporary projects, build artifacts and caches. They cover concurrent creation, reads during writes, incremental changes, delayed and replaced builds, alias migration, namespace suffixes, generated names, stale references, worktree isolation and recovery after a macOS memory stop.

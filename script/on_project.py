@@ -3,6 +3,7 @@
 import json
 import os
 import sys
+from functools import lru_cache
 from itertools import groupby
 from pathlib import Path
 
@@ -136,7 +137,33 @@ class Project:
             finally:
                 os.close(directory)
 
-    def sync_examples(self, db, current):
+    def changed_builds(self, db, current, since):
+        """Include pending builds and directories touched by an atomic installation."""
+        # A new source often precedes its first successful build.
+        pending = {}
+        for path, in db.execute("""
+            SELECT f.path FROM file f LEFT JOIN consumer c ON c.path=f.path WHERE c.path IS NULL
+        """):
+            if path in current and self.module(path).partition(".")[0] in self.project_libs:
+                pending[path] = current[path]
+
+        @lru_cache(maxsize=32)
+        def touched(lib, parent):
+            try:
+                info = (self.build[lib] / parent.replace(".", "/")).stat()
+            except OSError:
+                return True
+            # Include the boundary second on filesystems with coarse clocks.
+            return max(info.st_mtime_ns, info.st_ctime_ns) // 10**9 >= since // 10**9
+
+        for path, stamp in current.items():
+            module = self.module(path)
+            lib = module.partition(".")[0]
+            if lib in self.project_libs and touched(lib, module.rpartition(".")[0]):
+                pending[path] = stamp
+        return pending
+
+    def sync_examples(self, db, current, previous_paths=None):
         """Update examples when a consumer changes or its build finishes later."""
         db.execute("CREATE TABLE IF NOT EXISTS consumer(path PRIMARY KEY, stamp)")
         db.execute("""CREATE TABLE IF NOT EXISTS example(module, name, path, line,
@@ -159,7 +186,14 @@ class Project:
                 """, (path,))
             db.execute("DELETE FROM example WHERE path=?", (path,))
 
-        old = dict(db.execute("SELECT * FROM consumer"))
+        if previous_paths is None:
+            old = dict(db.execute("SELECT * FROM consumer"))
+        else:
+            old = {}
+            for path in previous_paths:
+                row = db.execute("SELECT stamp FROM consumer WHERE path=?", (path,)).fetchone()
+                if row:
+                    old[path] = row[0]
         for source, stamp, state in self.consumers(current):
             if old.get(source) == state:
                 del old[source]

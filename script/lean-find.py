@@ -301,6 +301,7 @@ def refresh(db, roots):
     # An old index has no inode data. Recheck files whose status changed
     # after that database was written, even when a save preserved their mtime.
     last_write = os.stat(db.execute("PRAGMA database_list").fetchone()[2]).st_mtime_ns
+    started = time.time_ns()
     current = {}
     if project:
         for folder, libs in project.folders.items():
@@ -319,8 +320,14 @@ def refresh(db, roots):
         name, header, module, words, path UNINDEXED, line UNINDEXED)""")
     # Keep the original file and FTS tables usable during a rolling update.
     db.execute("CREATE TABLE IF NOT EXISTS revision(id INTEGER PRIMARY KEY, changed INTEGER, inode INTEGER)")
+    pending = None
     if project:
-        project.sync_examples(db, current)
+        db.execute("CREATE TABLE IF NOT EXISTS project_scan(id INTEGER PRIMARY KEY, started INTEGER)")
+        last = db.execute("SELECT started FROM project_scan WHERE id=1").fetchone()
+        if args.changed_only and last is not None and last[0] < started:
+            pending = project.changed_builds(db, current, last[0])
+        else:
+            project.sync_examples(db, current)
     add_aliases = project and db.execute("PRAGMA user_version").fetchone()[0] == 0
     # Keep one source inventory. Only edits and removals need the old stamps.
     old = {}
@@ -340,6 +347,11 @@ def refresh(db, roots):
             del current[path]
         else:
             old[path] = (m, c, i)
+    if pending is not None:
+        # At this point current contains only new and edited sources, and
+        # old contains the previous stamps of edits and deletions.
+        pending.update(current)
+        project.sync_examples(db, pending, previous_paths=old.keys() | pending.keys())
     for path in chain(current, (p for p in old if p not in current)):
         if (not add_aliases and path in current and old.get(path) == (current[path][0], None, None)
                 and current[path][1] < last_write):
@@ -367,6 +379,9 @@ def refresh(db, roots):
             db.execute("INSERT INTO revision VALUES (?,?,?)", (row.lastrowid, changed, inode))
     if add_aliases:
         db.execute("PRAGMA user_version = 1")
+    if project:
+        # Remember the start so changes during this scan are checked again.
+        db.execute("INSERT OR REPLACE INTO project_scan VALUES (1, ?)", (started,))
     db.commit()
 
 
@@ -448,8 +463,11 @@ scopes.add_argument("--project", dest="selection", type=Path, metavar="CONFIG",
                     help="search libraries listed in a TOML file using the nearest Lake manifest")
 parser.add_argument("terms", nargs="+", help="a qualified name or word prefixes to match together")
 parser.add_argument("--batch", action="store_true", help="run each quoted argument as a separate query")
-parser.add_argument("--cached", action="store_true",
-                    help="use a committed project index without refreshing it, omitting changed hits")
+updates = parser.add_mutually_exclusive_group()
+updates.add_argument("--cached", action="store_true",
+                     help="read a committed project index without refreshing it, omitting changed hits")
+updates.add_argument("--changed-only", action="store_true",
+                     help="scan sources and check edited, pending and atomically installed project builds")
 parser.add_argument("-n", type=int, default=6, help="maximum hits per query (default 6)")
 args = parser.parse_args()
 queries = args.terms if args.batch else [" ".join(args.terms)]
@@ -457,6 +475,8 @@ if args.n < 1 or any(not re.search(r"[^\W_]", q) for q in queries):
     parser.error("use a word in each query and a positive result count")
 if args.cached and not (args.on or args.selection):
     parser.error("--cached needs --on or --project")
+if args.changed_only and not (args.on or args.selection):
+    parser.error("--changed-only needs --on or --project")
 
 cwd = Path.cwd()
 if args.on or args.selection:

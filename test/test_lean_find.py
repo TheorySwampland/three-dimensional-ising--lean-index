@@ -199,6 +199,62 @@ class ProjectTest(unittest.TestCase):
         (self.work / "lib/Mathlib/Base.lean").write_text("def replaced := 1")
         self.assertFalse(self.query("--cached", "Continuous.generated").stdout)
 
+    def test_changed_only_updates_sources_without_dropping_unrelated_uses(self):
+        base = self.work / "lib/.lake/build/lib/lean/Mathlib/Base"
+        write(base.with_suffix(".olean"), "object")
+        write(base.with_suffix(".ilean"), json.dumps({"module": "Mathlib.Base"}))
+
+        def build(name, label):
+            module = self.build.with_name(name)
+            write(module.with_suffix(".olean"), "object")
+            refs = [[0, "Mathlib.Base", label], {"usages": [[0]]}]
+            write(module.with_suffix(".ilean"),
+                  json.dumps({"module": "ONModel3D." + name, "references": refs}))
+
+        build("Definition", "before")
+        self.assertIn("[reference]", self.query("--changed-only", "before").stdout)
+        self.query("--changed-only", "--cached", "first", success=False)
+        other = write(self.work / "ONModel3D/Second.lean", "def added := 1")
+        self.assertIn("def added", self.query("--changed-only", "added").stdout)
+        self.assertFalse(self.query("--cached", "another").stdout)
+        build("Second", "another")
+        result = self.query("--changed-only", "--batch", "added", "before", "another")
+        self.assertIn("def added", result.stdout)
+        self.assertEqual(result.stdout.count("[reference]"), 2)
+        self.source.write_text("theorem replaced : True := trivial")
+        build("Definition", "after")
+        other.unlink()
+        result = self.query("--changed-only", "--batch", "before", "after", "another", "replaced")
+        self.assertIn("theorem replaced", result.stdout)
+        self.assertIn("[reference] after", result.stdout)
+        self.assertEqual(result.stdout.count("[reference]"), 1)
+        self.assertFalse(self.query("--cached", "added").stdout)
+        # Rebuilding without an edit invalidates old evidence immediately.
+        build("Definition", "latebuild")
+        self.assertFalse(self.query("--changed-only", "after").stdout)
+        self.assertIn("[reference] latebuild", self.query("latebuild").stdout)
+        # A compiler can install new artifacts by rename after an upstream edit.
+        refs = [[0, "Mathlib.Base", "newuse"], {"usages": [[0]]}]
+        tmp = write(self.build.with_suffix(".tmp"),
+                    json.dumps({"module": "ONModel3D.Definition", "references": refs}))
+        tmp.replace(self.build.with_suffix(".ilean"))
+        self.assertIn("[reference] newuse", self.query("--changed-only", "newuse").stdout)
+        self.assertFalse(self.query("--cached", "latebuild").stdout)
+        # Older caches have no scan time. The first changed-only pass must
+        # also check in-place writes to previously indexed builds.
+        with closing(sqlite3.connect(self.database())) as db:
+            db.execute("DROP TABLE project_scan")
+            db.commit()
+        build("Definition", "migrated")
+        self.assertIn("[reference] migrated", self.query("--changed-only", "migrated").stdout)
+
+    def test_changed_only_project_layout(self):
+        self.command[-1:] = ["--project", str(self.index / "config/on.toml")]
+        self.assertIn("theorem first", self.query("--changed-only", "first").stdout)
+        self.source.rename(self.work / "ONModel3D/Renamed.lean")
+        self.assertIn("Renamed.lean", self.query("--changed-only", "first").stdout)
+        self.assertNotIn("Definition.lean", self.query("--cached", "first").stdout)
+
     def test_read_during_write(self):
         self.query("first")
         path = self.database()
