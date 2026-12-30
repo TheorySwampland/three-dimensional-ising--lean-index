@@ -83,6 +83,51 @@ class ProjectTest(unittest.TestCase):
         b.unlink()
         self.assertFalse(self.query("distinctName").stdout)
 
+    def test_qualified_suffix_before_keywords(self):
+        write(self.work / "ONModel3D/Axis.lean",
+              "namespace Long.Axis\nlemma support : True := trivial\n"
+              "lemma support_aux : True := trivial\nend Long.Axis\n")
+        for mode in ([], ["--cached"]):
+            result = self.query(*mode, "-n", "1", "Axis.support")
+            self.assertIn("Long.Axis.support (import", result.stdout)
+            self.assertIn("suffix", result.stderr)
+        self.assertNotIn("suffix", self.query("_root_.Axis.support").stderr)
+        write(self.work / "ONModel3D/Local.lean",
+              "namespace Axis\nlemma support : True := trivial\nend Axis")
+        exact = self.query("Axis.support")
+        self.assertIn(" Axis.support (import", exact.stdout)
+        self.assertNotIn("Long.Axis.support", exact.stdout)
+        self.assertFalse(exact.stderr)
+
+    def test_stale_top_hit_does_not_hide_valid_result(self):
+        for tag in ["AA", "BB", "CC"]:
+            write(self.work / f"ONModel3D/{tag}.lean",
+                  f"namespace {tag}\nlemma valid : True := trivial\nend {tag}")
+        ranked = self.query("valid").stdout.splitlines()
+        self.assertEqual(len(ranked), 3)
+        for line in ranked[:2]:
+            (self.work / line.split(":")[0]).unlink()
+        read = self.query("--cached", "-n", "1", "valid")
+        self.assertEqual(read.stdout.strip(), ranked[-1])
+        self.assertIn("stale", read.stderr)
+
+    def test_alias_migration_and_refresh(self):
+        write(self.source, 'namespace S\nlemma full : True := trivial\n'
+              '@[deprecated (since := "2026-01-01")] protected alias short := full\n'
+              'private alias internal := full\nend S')
+        self.assertIn("alias short := full", self.query("S.short").stdout)
+        self.assertNotIn(" S.internal ", self.query("S.internal").stdout)
+        with closing(sqlite3.connect(self.database())) as db:
+            db.execute("DELETE FROM decl WHERE name = 'S.short'")
+            db.execute("PRAGMA user_version = 0")
+            db.commit()
+        self.assertFalse(self.query("--cached", "S.short").stdout)
+        self.assertIn("alias short := full", self.query("S.short").stdout)
+        self.assertEqual(self.query("S.full").stdout.count(" S.full (import"), 1)
+        self.assertEqual(self.query("S.short").stdout.count(" S.short (import"), 1)
+        self.source.write_text("namespace S\nlemma full : True := trivial\nend S")
+        self.assertFalse(self.query("S.short").stdout)
+
     def test_build_and_revoke_evidence(self):
         def status():
             return self.query("Continuous.comp").stdout

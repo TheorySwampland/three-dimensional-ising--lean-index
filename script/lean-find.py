@@ -31,6 +31,10 @@ DECL = re.compile(
     r"(?:theorem|lemma|def|abbrev|structure|class|inductive)\s+([^\s:([{]+)"
 )
 AXIOM = re.compile(r"^(?:@\[.*?\]\s+)*(?:(?:protected|public)\s+)*axiom\s+([^\s:([{]+)")
+ALIAS = re.compile(
+    r"^(?:@\[.*?\]\s+)*(?:(?:protected|public|noncomputable)\s+)*alias\s+"
+    r"([\w'.«»]+[!?]?)\s*:="
+)
 CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 SCOPE = re.compile(
     r"(?:@\[.*?\]\s+)*(?:(?:noncomputable|public|private|meta)\s+)*"
@@ -122,24 +126,30 @@ def scan(folder, files, roots=None):
             files[path] = stamp
 
 
-def source_lines(path):
+def source_lines(path, *, aliases_only=False):
     text = Path(path).read_text(encoding="utf-8")
+    if aliases_only and "alias" not in text:
+        return []
     return re.sub(r"/-.*?-/|--[^\n]*", lambda m: "\n" * m[0].count("\n"),
                   text, flags=re.S).splitlines()
 
 
-def declarations(path, module):
-    lines = source_lines(path)
+def declarations(path, module, *, aliases_only=False):
+    lines = source_lines(path, aliases_only=aliases_only)
     names = names_in(lines) if project else {
         n: m[1] for n, text in enumerate(lines, 1) if (m := DECL.match(text))
     }
     for line, name in names.items():
         i = j = line - 1
+        alias = ALIAS.match(lines[i])
+        if aliases_only and not alias:
+            continue
         while ":=" not in lines[j] and not lines[j].endswith("where"):
             if j + 1 == len(lines) or not lines[j + 1].startswith(" "):
                 break
             j += 1
-        header = " ".join(" ".join(lines[i:j + 1]).partition(":=")[0].split())
+        statement = lines[i] if alias else " ".join(lines[i:j + 1]).partition(":=")[0]
+        header = " ".join(statement.split())
         yield name, header, module, CAMEL.sub(" ", module + " " + header), path, i + 1
 
 
@@ -159,7 +169,7 @@ def names_in(lines):
     names = {}
     scopes = []
     for line, text in enumerate(lines, 1):
-        if match := DECL.match(text) or (args.selection and AXIOM.match(text)):
+        if match := DECL.match(text) or (project and ALIAS.match(text)) or (args.selection and AXIOM.match(text)):
             name = match[1]
             if name.startswith("_root_."):
                 names[line] = name.removeprefix("_root_.")
@@ -219,24 +229,67 @@ def project_search(db, text, limit, previous, dotted):
     # Restrict the first pass to names, then use recorded examples to rank ties.
     if dotted or re.fullmatch(r"[\w'«»]+[!?]?", text):
         goal = text.removeprefix("_root_.")
-        rows = db.execute("""
+        suffix = not text.startswith("_root_.") and not (previous and dotted)
+        rows = project_rows(db, """
             SELECT path, line, header, name, module FROM decl d
             WHERE decl MATCH ? AND (name = ? OR (? AND substr(name, -length(?) - 1) = '.' || ?))
             ORDER BY name = ? DESC,
                 (SELECT count(*) FROM example e WHERE e.module = d.module AND e.name = d.name) DESC,
-                bm25(decl, 10, 3, 0.3, 0.5), path, line LIMIT ?
-        """, (f'name : "{goal}"', goal, not dotted, goal, goal, goal, limit)).fetchall()
+                bm25(decl, 10, 3, 0.3, 0.5), path, line, d.rowid
+        """, (f'name : "{goal}"', goal, suffix, goal, goal, goal), limit)
+        if dotted and rows:
+            if rows[0][3] == goal:
+                return [row for row in rows if row[3] == goal]
+            print(f"No exact declaration for {text}. Showing name suffix matches.", file=sys.stderr)
         if rows or previous:
             return rows
     terms = [word for word in re.findall(r"\w+", text) if word.strip("_")]
     query = " ".join(f'"{word}"*' for word in terms)
-    rows = db.execute("""
+    rows = project_rows(db, """
         SELECT path, line, header, name, module FROM decl d WHERE decl MATCH ?
         ORDER BY EXISTS (SELECT 1 FROM example e WHERE e.module = d.module AND e.name = d.name) DESC,
-            bm25(decl, 10, 3, 0.3, 0.5), path, line LIMIT ?
-    """, (query, limit)).fetchall()
+            bm25(decl, 10, 3, 0.3, 0.5), path, line, d.rowid
+    """, (query,), limit)
     if dotted and rows:
         print(f"No exact declaration for {text}. Showing keyword matches.", file=sys.stderr)
+    return rows
+
+
+def current_source(db, path):
+    try:
+        stamp = version(os.stat(path, follow_symlinks=False))
+    except FileNotFoundError:
+        return False
+    return stamp == db.execute("""
+        SELECT stamp, changed, inode FROM file JOIN revision ON revision.id = file.rowid
+        WHERE path=?
+    """, (path,)).fetchone()
+
+
+def project_rows(db, sql, params, limit):
+    if not args.cached:
+        return db.execute(sql + " LIMIT ?", (*params, limit)).fetchall()
+    # A stale high-ranking result must not hide a lower-ranked valid one.
+    rows = []
+    offset = 0
+    size = limit
+    fresh = {}
+    while len(rows) < limit:
+        batch = db.execute(sql + " LIMIT ? OFFSET ?", (*params, size, offset)).fetchall()
+        for row in batch:
+            path = row[0]
+            if path not in fresh:
+                fresh[path] = current_source(db, path)
+            if fresh[path]:
+                rows.append(row)
+                if len(rows) == limit:
+                    break
+        if len(batch) < size:
+            break
+        offset += size
+        size = min(size * 2, 512)
+    if False in fresh.values():
+        print("Omitted stale hits. Run without --cached to refresh.", file=sys.stderr)
     return rows
 
 
@@ -264,17 +317,27 @@ def refresh(db, roots):
     db.execute("CREATE TABLE IF NOT EXISTS revision(id INTEGER PRIMARY KEY, changed INTEGER, inode INTEGER)")
     if project:
         project.sync_examples(db, current)
+    add_aliases = project and db.execute("PRAGMA user_version").fetchone()[0] == 0
     # Keep one source inventory. Only edits and removals need the old stamps.
     old = {}
     for path, m, c, i in db.execute("""
         SELECT path, stamp, changed, inode FROM file LEFT JOIN revision ON file.rowid = revision.id
     """):
         if current.get(path) == (m, c, i):
+            if add_aliases:
+                # Version zero already contains all ordinary declarations.
+                # Append only the missing aliases, in the same WAL transaction.
+                try:
+                    rows = list(declarations(path, project.module(path), aliases_only=True))
+                    if rows and version(os.stat(path, follow_symlinks=False)) == current[path]:
+                        db.executemany("INSERT INTO decl VALUES (?,?,?,?,?,?)", rows)
+                except (FileNotFoundError, UnicodeDecodeError):
+                    pass
             del current[path]
         else:
             old[path] = (m, c, i)
     for path in chain(current, (p for p in old if p not in current)):
-        if (path in current and old.get(path) == (current[path][0], None, None)
+        if (not add_aliases and path in current and old.get(path) == (current[path][0], None, None)
                 and current[path][1] < last_write):
             # Seed identity for unchanged legacy rows without re-indexing declarations.
             db.execute("INSERT INTO revision SELECT rowid, ?, ? FROM file WHERE path=?",
@@ -298,6 +361,8 @@ def refresh(db, roots):
             stamp, changed, inode = current[path]
             row = db.execute("INSERT INTO file VALUES (?,?)", (path, stamp))
             db.execute("INSERT INTO revision VALUES (?,?,?)", (row.lastrowid, changed, inode))
+    if add_aliases:
+        db.execute("PRAGMA user_version = 1")
     db.commit()
 
 
@@ -317,27 +382,8 @@ def snapshot(db, queries, limit, previous=False):
         answers = []
         for text in queries:
             rows = search(db, text.strip(), limit, previous)
-            if previous or args.cached:
-                if previous and not rows:
-                    return None
-                stale = set()
-                for path in {row[0] for row in rows}:
-                    try:
-                        stamp = version(os.stat(path, follow_symlinks=False))
-                    except FileNotFoundError:
-                        stale.add(path)
-                        continue
-                    stored = db.execute("""
-                        SELECT stamp, changed, inode FROM file JOIN revision ON revision.id = file.rowid
-                        WHERE path=?
-                    """, (path,)).fetchone()
-                    if stamp != stored:
-                        stale.add(path)
-                if stale:
-                    if previous:
-                        return None
-                    rows = [row for row in rows if row[0] not in stale]
-                    print("Omitted stale hits. Run without --cached to refresh.", file=sys.stderr)
+            if previous and (not rows or any(not current_source(db, p) for p in {r[0] for r in rows})):
+                return None
             if project:
                 rows = [(path, line, describe(db, path, line, header, name, module))
                         for path, line, header, name, module in rows]
