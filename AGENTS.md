@@ -12,7 +12,7 @@
 
 ## Maintenance
 
-* 接受新需求，或调整结构、导航文档、流程、脚本与配置，读 [Meta Workflow](metaflow/README.md)。
+* 新需求或修改仓库，读 [Meta Workflow](metaflow/README.md)。
 * [Seed](metaflow/seed/README.md) 由 RepositorySeed 分发。保留原文，仓库特有的元流程写在 `metaflow/`。
 * 只提交自己的改动，按可核查的阶段分批提交。私有账号、调度信息和本机绝对路径留在本地，发布须经 Owner 授权。
 
