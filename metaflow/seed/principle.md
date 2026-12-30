@@ -8,6 +8,7 @@
 * **Single source of truth**：各部分职责分明，内容仅在必要时重复。
 * **Occam's razor**：新增内容后审视能否精简，避免仓库无序膨胀。
 * **Rule of Three**：同类需求反复出现后，再拆分为通用与特化部分，避免过度抽象。
+* **Composition over inheritance**：各部分独立定义、按需组合，仅在完全兼容原结构时继承。
 
 ## Doc as neuron
 
@@ -18,7 +19,7 @@
 ### Architecture
 
 * 目录 `workflow/` 放置流程文档；`metaflow/` 放置流程的流程文档。
-* `metaflow/seed/` 不可变，需要特化时在 `metaflow/` 中另写一篇作为入口，开头写明先读原文，冲突时优先。
+* `metaflow/seed/` 不可变，需要特化时在 `metaflow/` 中另写一篇作为入口，开头写明先读原文，再补充本仓库的约定。
 * 目录不足以表明文档的类型时，可以用 `<name>.<type>.md` 命名。例如：流程 `flow`，状态 `state`，代码产物 `out`。
 
 ### Propagation
