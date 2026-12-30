@@ -1,6 +1,6 @@
 # Seed
 
-<!-- Distributed from https://github.com/yuriever/RepositorySeed at commit 1a9b3ba. -->
+<!-- Distributed from https://github.com/yuriever/RepositorySeed at commit d0ccd49. -->
 
 * [document-writing.md](document-writing.md)
 * [principle.md](principle.md)
