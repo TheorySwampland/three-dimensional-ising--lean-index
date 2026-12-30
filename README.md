@@ -29,7 +29,9 @@ From the root of the O(N) Lean checkout, use `--on` to search the project and it
   IsingI.Gibbs.unique 'phaseDiagram classification' Continuous.comp
 ```
 
-The [library selection](config/on.toml) includes the phase diagram, spin field, staged maximal correlation estimate, Ising proof and statement packages, Mathlib and SchwartzNuclear.
+The [library selection](config/on.toml) includes the phase diagram, spin field, staged maximal correlation estimate, Ising proof and statement packages, Mathlib, SchwartzNuclear and exact names from the pinned Lean release's `Init` library.
+
+To check a name that triggers a deprecation warning, search for both spellings. In releases that deprecate `if_pos`, `lean-find --on --cached --batch if_pos ite_eq_left` shows the old source header with its replacement and the new theorem's location. The index writer must run once after this update.
 
 For a busy checkout, let one caller refresh the index with the command above. Other callers can search the last committed snapshot without scanning the tree or taking the refresh lock.
 
@@ -48,7 +50,7 @@ Use a regular refresh after dependency changes or if the compiler rewrites exist
 
 To search another local project, pass `--project CONFIG` from its root or a subdirectory. This mode uses Python 3.11+ and the nearest `lake-manifest.json`. The TOML file can live outside the checkout. A relative path is resolved from the directory where you run the command.
 
-The key `project` selects the current package. Other keys name packages in the manifest. Each array lists root modules to index, including their submodules. A project with a library named `Example` and a Mathlib dependency could use the following `libraries.toml`.
+The key `project` selects the current package. Other keys name packages in the manifest or select the optional toolchain sources below. Each array lists root modules to index, including their submodules. A project with a library named `Example` and a Mathlib dependency could use the following `libraries.toml`.
 
 ```toml
 project = ["Example"]
@@ -62,6 +64,10 @@ With `INDEX` set to the path of this index checkout, run the query from the proj
 ```
 
 Both `--project` and `--on` resolve local paths, package overrides and library `srcDir` entries in `lakefile.toml`. They report missing libraries and never fetch packages or build Lean files. Omit both options for the Ising development search.
+
+Add `lean-toolchain = ["Init"]` to include exact names from a locally installed release. A Lake package named `lean-toolchain` takes precedence. The checkout must pin a release such as `leanprover/lean4:v4.37.0-rc1`. The search looks under `$ELAN_HOME/toolchains` or `~/.elan/toolchains` without invoking Elan. A missing installation or a moving channel such as `stable` leaves the Lake search available.
+
+Toolchain hits carry the `source` label. The index checks the public name and source line against the release's `.ilean` file. Keyword searches still use the selected Lake libraries. Readers skip toolchain entries after a change to the release, source or metadata until the writer refreshes them.
 
 ## Evidence
 
@@ -78,7 +84,7 @@ Results from `--project` and `--on` include the qualified name, module and an ev
 
 A qualified name first looks for an exact declaration. In Lake projects, a shorter name such as `Reheat.Axis.line_action` can also match a longer namespace ending in that exact sequence of components. The CLI labels these matches on stderr. A leading `_root_.` disables this suffix search. Keyword matches are a separate fallback. For short names, references in more project modules help break ties. Keyword results favor declarations used by the project. The labels describe local files and recorded uses. They do not certify proofs or verify Git revisions. Check availability with `#check @Qualified.name` in your own imports.
 
-Project searches include single-name aliases such as `protected alias short := full`. The result shows the target and any deprecation attribute on the same line. The first refresh of an older project index scans the existing sources once to add these aliases. Concurrent readers can still use the previous snapshot.
+Project searches include single-name aliases such as `protected alias short := full`. The result shows the target. Newly indexed headers also include a deprecation attribute written on the preceding line. The first refresh of an older project index scans the existing sources once to add these aliases. Concurrent readers can still use the previous snapshot.
 
 When a search phrase returns no matches, try a declaration name or two distinctive terms. A long description requires every term to occur in one indexed declaration or its module.
 
@@ -86,7 +92,7 @@ Lean may generate a declaration from another one, for example with `@[to_additiv
 
 Each project mode uses a separate local cache for each checkout and resolved library layout. The first search indexes the selected sources. Later searches also detect newly built project references. No query history is collected.
 
-Project searches read at most 8 MiB per `.ilean` file plus one byte to detect growth. Larger or incomplete files contribute no build evidence. Source headers remain searchable.
+Project searches read at most 8 MiB per `.ilean` file plus one byte to detect growth. Larger or incomplete files contribute no build evidence. Lake source headers remain searchable.
 
 ## Local data
 
@@ -100,4 +106,4 @@ The [library list](config/library.txt) selects the root modules under each `rese
 
 ## Verification
 
-Run `uv run --offline --no-project python -B -m unittest discover -s test` in this repository. The tests create temporary projects, build artifacts and caches. They cover concurrent creation, reads during writes, incremental changes, delayed and replaced builds, alias migration, namespace suffixes, generated names, stale references, worktree isolation and recovery after a macOS memory stop.
+Run `uv run --offline --no-project python -B -m unittest discover -s test` in this repository. The tests create temporary projects, build artifacts and caches. They cover concurrent creation, reads during writes, incremental changes, delayed and replaced builds, alias migration, namespace suffixes, pinned release changes, generated names, stale references, worktree isolation and recovery after a macOS memory stop.

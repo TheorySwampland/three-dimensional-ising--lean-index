@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sys
 from functools import lru_cache
 from itertools import groupby
@@ -23,6 +24,34 @@ def packages_at(root, manifest):
                 packages[entry["name"]] = root / entry["dir"]
     packages["project"] = root
     return packages
+
+
+def installed_sources(root):
+    """Find an installed, pinned Lean 4 release without launching Elan."""
+    try:
+        pin = (root / "lean-toolchain").read_text().strip()
+    except (OSError, UnicodeError):
+        return None
+    if not re.fullmatch(r"leanprover/lean4:v\d+\.\d+\.\d+(?:-rc\d+)?", pin):
+        return None
+    home = Path(os.environ.get("ELAN_HOME") or Path.home() / ".elan")
+    tool = pin.replace("/", "--").replace(":", "---")
+    src = (home / "toolchains" / tool).resolve() / "src/lean"
+    return src if src.is_dir() else None
+
+
+def read_module(index, info, module):
+    # Evidence is optional. Never read an unbounded or growing build file.
+    if not 0 < info.st_size <= 8 * 1024 * 1024:
+        return None
+    with index.open("rb") as stream:
+        raw = stream.read(info.st_size + 1)
+    if len(raw) != info.st_size:
+        return None
+    data = json.loads(raw)
+    if isinstance(data, dict) and data.get("module") == module:
+        return data
+    return None
 
 
 def references(data, libraries):
@@ -54,11 +83,17 @@ class Project:
         self.folders = {}
         self.build = {}
         self.project_libs = set()
+        self.tool_root = None
+        self.tool_libs = set()
         for package, libraries in tomllib.loads(config.read_text()).items():
             if not isinstance(libraries, list) or not all(
                 isinstance(lib, str) and lib and "/" not in lib and "." not in lib for lib in libraries
             ):
                 raise ValueError(f"{package} must list Lean root modules, e.g. [\"MyLib\"]")
+            if package == "lean-toolchain" and package not in packages:
+                self.tool_root = installed_sources(root)
+                self.tool_libs = set(libraries)
+                continue
             base = packages.get(package)
             if not base or not base.is_dir():
                 print(f"Missing local Lake package: {package}", file=sys.stderr)
@@ -87,6 +122,23 @@ class Project:
     def artifact(self, module):
         return self.build[module.partition(".")[0]] / (module.replace(".", "/") + ".ilean")
 
+    def tool_index(self, source):
+        relative = Path(source).relative_to(self.tool_root)
+        return self.tool_root.parents[1] / "lib/lean" / relative.with_suffix(".ilean")
+
+    def tool_names(self, source, module):
+        """Use the release index for namespaces and visibility, never as proof evidence."""
+        index = self.tool_index(source)
+        try:
+            data = read_module(index, index.stat(), module)
+        except (OSError, ValueError, RecursionError):
+            return {}
+        if not data or not isinstance(data.get("decls"), dict):
+            return {}
+        return {(pos[4] + 1, name.rsplit(".", 1)[-1]): name
+                for name, pos in data["decls"].items() if not name.startswith("_private.")
+                and isinstance(pos, list) and len(pos) >= 5 and isinstance(pos[4], int)}
+
     def record(self, module, source):
         """Require both Lean artifacts and reject ones older than their source."""
         index = self.artifact(module)
@@ -97,15 +149,8 @@ class Project:
             if (not obj.st_size or min(info.st_mtime_ns, obj.st_mtime_ns) < src.st_mtime_ns
                     or min(info.st_ctime_ns, obj.st_ctime_ns) < src.st_ctime_ns):
                 return None
-            # Evidence is optional. Never read an unbounded or growing build file.
-            if not 0 < info.st_size <= 8 * 1024 * 1024:
-                return None
-            with index.open("rb") as stream:
-                raw = stream.read(info.st_size + 1)
-            if len(raw) != info.st_size:
-                return None
-            data = json.loads(raw)
-            if isinstance(data, dict) and data.get("module") == module:
+            data = read_module(index, info, module)
+            if data:
                 return data, obj.st_mtime_ns
         except (OSError, ValueError, RecursionError):
             pass

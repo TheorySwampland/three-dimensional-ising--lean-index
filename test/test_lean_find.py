@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -254,6 +255,54 @@ class ProjectTest(unittest.TestCase):
         self.source.rename(self.work / "ONModel3D/Renamed.lean")
         self.assertIn("Renamed.lean", self.query("--changed-only", "first").stdout)
         self.assertNotIn("Definition.lean", self.query("--cached", "first").stdout)
+
+    def test_pinned_release_names_and_deprecations(self):
+        home = self.root / "elan"
+        config = self.index / "config/on.toml"
+        pin = self.work / "lean-toolchain"
+
+        def install(version, name):
+            folder = home / "toolchains" / ("leanprover--lean4---" + version)
+            src = write(folder / "src/lean/Init/Core.lean",
+                        f"@[deprecated {name}]\ntheorem old : True := trivial\n"
+                        f"theorem {name} : True := trivial\ntheorem hidden : True := trivial\n")
+            decls = {"old": [0, 0, 0, 0, 1], name: [0, 0, 0, 0, 2],
+                     "_private.Init.Core.0.hidden": [0, 0, 0, 0, 3]}
+            idx = write(folder / "lib/lean/Init/Core.ilean",
+                        json.dumps({"module": "Init.Core", "decls": decls}))
+            return src, idx
+
+        with patch.dict(os.environ, ELAN_HOME=str(home)):
+            self.query("first")
+            before = self.database()
+            write(config, config.read_text() + '\nlean-toolchain = ["Init"]')
+            _, idx = install("v4.1.0-rc1", "correct")
+            write(pin, "leanprover/lean4:v4.1.0-rc1\n")
+            self.assertFalse(self.query("--cached", "old").stdout)
+            result = self.query("--changed-only", "--batch", "old", "correct")
+            self.assertEqual(self.database(), before)
+            self.assertIn("Core.lean:2  [source] old (import Init.Core)  @[deprecated correct]", result.stdout)
+            self.assertIn("Core.lean:3  [source] correct", result.stdout)
+            self.assertFalse(self.query("--cached", "hidden").stdout)
+            write(idx, "broken")
+            self.assertFalse(self.query("--cached", "old").stdout)
+            self.assertFalse(self.query("--changed-only", "correct").stdout)
+            first, _ = install("v4.1.0-rc1", "correct")
+            self.assertIn("correct", self.query("old").stdout)
+            first.write_text("theorem changed : True := trivial")
+            stale = self.query("--cached", "old")
+            self.assertFalse(stale.stdout)
+            self.assertIn("stale", stale.stderr)
+            install("v4.1.0-rc1", "correct")
+            self.assertIn("correct", self.query("old").stdout)
+            install("v4.1.0", "updated")
+            write(pin, "leanprover/lean4:v4.1.0")
+            self.assertFalse(self.query("--cached", "old").stdout)
+            self.assertIn("deprecated updated", self.query("--changed-only", "old").stdout)
+            self.assertFalse(self.query("--cached", "correct").stdout)
+            write(pin, "leanprover/lean4:stable")
+            self.assertFalse(self.query("--cached", "old").stdout)
+            self.assertIn("theorem first", self.query("first").stdout)
 
     def test_read_during_write(self):
         self.query("first")

@@ -1,4 +1,5 @@
 # Root libraries in the O(N) project and its resolved Lake dependencies.
+lean-toolchain = ["Init"]
 project = ["ONModel3D", "MaximalCorrelation"]
 three_dimensional_ising_model_lean = [
   "IsingI", "UniqueCFT", "StressTensor", "ConstructiveQFT", "NonzeroQFT",

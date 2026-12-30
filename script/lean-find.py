@@ -150,6 +150,8 @@ def declarations(path, module, *, aliases_only=False):
             j += 1
         statement = lines[i] if alias else " ".join(lines[i:j + 1]).partition(":=")[0]
         header = " ".join(statement.split())
+        if project and i and re.fullmatch(r"@\[deprecated\s+.*\]", lines[i - 1].strip()):
+            header = lines[i - 1].strip() + " " + header
         yield name, header, module, CAMEL.sub(" ", module + " " + header), path, i + 1
 
 
@@ -224,6 +226,28 @@ def search(db, text, limit, previous=False):
     return rows
 
 
+def toolchain_name(db, goal, limit):
+    if not project.tool_root or not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='tool_decl'").fetchone():
+        return []
+    rows = []
+    for row in db.execute("""
+            SELECT path, line, header, name, module FROM tool_decl
+            WHERE name=? ORDER BY path, line""", (goal,)):
+        path, _, _, _, module = row
+        if module.partition(".")[0] not in project.tool_libs:
+            continue
+        if Path(path) != project.tool_root / (module.replace(".", "/") + ".lean"):
+            continue
+        if current_source(db, path):
+            rows.append(row)
+            if len(rows) == limit:
+                break
+        elif args.cached:
+            print("Omitted stale toolchain hit. Have the index writer refresh without --cached.", file=sys.stderr)
+    return rows
+
+
 def project_search(db, text, limit, previous, dotted):
     # A frequent short name such as "comp" occurs in thousands of headers.
     # Restrict the first pass to names, then use recorded examples to rank ties.
@@ -237,6 +261,10 @@ def project_search(db, text, limit, previous, dotted):
                 (SELECT count(*) FROM example e WHERE e.module = d.module AND e.name = d.name) DESC,
                 bm25(decl, 10, 3, 0.3, 0.5), path, line, d.rowid
         """, (f'name : "{goal}"', goal, suffix, goal, goal, goal), limit)
+        if not rows or rows[0][3] != goal:
+            core = toolchain_name(db, goal, limit)
+            if core:
+                return core if dotted else (core + rows)[:limit]
         if dotted and rows:
             if rows[0][3] == goal:
                 return [row for row in rows if row[3] == goal]
@@ -259,11 +287,24 @@ def project_search(db, text, limit, previous, dotted):
     return rows
 
 
+def tool_stamp(path, source):
+    # Elan may extract the sources last. Check release mtimes for ordering
+    # and record both identities to detect subsequent moves and edits.
+    try:
+        info = project.tool_index(path).stat()
+    except OSError:
+        return None
+    return repr((source, version(info))) if info.st_mtime_ns >= source[0] else None
+
+
 def current_source(db, path):
     try:
         stamp = version(os.stat(path, follow_symlinks=False))
     except FileNotFoundError:
         return False
+    if os.path.isabs(path):
+        row = db.execute("SELECT stamp FROM tool_file WHERE path=?", (path,)).fetchone()
+        return row == (tool_stamp(path, stamp),)
     return stamp == db.execute("""
         SELECT stamp, changed, inode FROM file JOIN revision ON revision.id = file.rowid
         WHERE path=?
@@ -295,6 +336,42 @@ def project_rows(db, sql, params, limit):
     if False in fresh.values():
         print("Omitted stale hits. Have the index writer refresh without --cached.", file=sys.stderr)
     return rows
+
+
+def refresh_toolchain(db):
+    # Keep exact names from the pinned compiler separate from Lake files and
+    # references, so enabling them leaves the existing project cache usable.
+    if not project.tool_root or not project.tool_libs:
+        return
+    current = {}
+    try:
+        scan(str(project.tool_root), current, project.tool_libs)
+    except OSError:
+        print("Cannot read the pinned toolchain sources. Skipping their refresh.", file=sys.stderr)
+        return
+    current = {p: stamp for p, s in current.items() if (stamp := tool_stamp(p, s))}
+    db.execute("CREATE TABLE IF NOT EXISTS tool_file(path PRIMARY KEY, stamp)")
+    db.execute("""CREATE TABLE IF NOT EXISTS tool_decl(name, header, module, path, line,
+        PRIMARY KEY(path,line)) WITHOUT ROWID""")
+    db.execute("CREATE INDEX IF NOT EXISTS tool_name ON tool_decl(name)")
+    for path, stamp in list(db.execute("SELECT path, stamp FROM tool_file")):
+        if current.get(path) == stamp:
+            del current[path]
+            continue
+        db.execute("DELETE FROM tool_decl WHERE path=?", (path,))
+        db.execute("DELETE FROM tool_file WHERE path=?", (path,))
+    for path, stamp in current.items():
+        module = os.path.relpath(path, project.tool_root)[:-5].replace("/", ".")
+        try:
+            names = project.tool_names(path, module)
+            rows = [(name, h, m, p, i) for n, h, m, _, p, i in declarations(path, module)
+                    if (name := names.get((i, n.rstrip(".").rsplit(".", 1)[-1])))]
+            if tool_stamp(path, version(os.stat(path, follow_symlinks=False))) != stamp:
+                continue
+        except (OSError, UnicodeDecodeError):
+            continue
+        db.executemany("INSERT INTO tool_decl VALUES (?,?,?,?,?)", rows)
+        db.execute("INSERT INTO tool_file VALUES (?,?)", (path, stamp))
 
 
 def refresh(db, roots):
@@ -380,6 +457,7 @@ def refresh(db, roots):
     if add_aliases:
         db.execute("PRAGMA user_version = 1")
     if project:
+        refresh_toolchain(db)
         # Remember the start so changes during this scan are checked again.
         db.execute("INSERT OR REPLACE INTO project_scan VALUES (1, ?)", (started,))
     db.commit()
@@ -394,6 +472,8 @@ def describe(db, path, line, header, name, module):
             return f"[axiom] {name} (module {module})  {header}"
         if module.split(".")[-1] == "Challenge":
             return f"[statement] {name} (module {module})  {header}"
+    if os.path.isabs(path):
+        return f"[source] {name} (import {module})  {header}"
     return project.describe(db, path, line, header, name, module)
 
 
