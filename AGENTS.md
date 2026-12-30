@@ -5,6 +5,9 @@
 ## Task
 
 * 编写或修改任何文档，读 [Document Writing](metaflow/seed/document-writing.md)。
+
+* 设计或演化任何流程，读 [Meta Workflow](metaflow/README.md)。
+
 * 查询已有声明，见 [Usage](README.md#usage) 和 `./lean-find --help`。实际证明遵守 [Lean 仓库的约定](https://github.com/TheorySwampland/three-dimensional-ising--lean/blob/main/AGENTS.md)。
 * 调整 Ising 开发树范围，改 [library.txt](config/library.txt)。调整 [O(N) 检索](README.md#on) 范围，改 [on.toml](config/on.toml)。其他工程的库选择见 [Lake project](README.md#lake-project)。
 * 查询和增量更新见 [lean-find.py](script/lean-find.py)，本地依赖解析和引用证据见 [on_project.py](script/on_project.py)。保留仓根 `./lean-find` 入口。
@@ -12,7 +15,6 @@
 
 ## Maintenance
 
-* 新需求或修改仓库，读 [Meta Workflow](metaflow/README.md)。
 * [Seed](metaflow/seed/README.md) 由 RepositorySeed 分发。保留原文，仓库特有的元流程写在 `metaflow/`。
 * 只提交自己的改动，按可核查的阶段分批提交。私有账号、调度信息和本机绝对路径留在本地，发布须经 Owner 授权。
 
