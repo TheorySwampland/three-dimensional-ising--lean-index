@@ -15,7 +15,6 @@ Local index of the Lean declarations of the three-dimensional Ising model, with 
 
 ## Maintenance
 
-* [Seed](metaflow/seed/README.md) is distributed by RepositorySeed. Keep it verbatim, and write repository-specific metaflow in `metaflow/`.
 * Commit only the changes of the task, in batches at verifiable stages. Keep private accounts, scheduling information and absolute local paths local. Publishing requires authorization from Owner.
 
 ## Convention
