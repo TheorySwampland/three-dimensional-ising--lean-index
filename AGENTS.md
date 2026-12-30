@@ -2,7 +2,7 @@
 
 本仓维护三维 Ising 的本地 Lean 声明索引，支持检索 O(N) 等 Lake 工程及其本地依赖。
 
-## Task
+## Workflow
 
 * 编写或修改任何文档，读 [Document Writing](metaflow/seed/document-writing.md)。
 
