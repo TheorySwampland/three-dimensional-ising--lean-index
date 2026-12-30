@@ -75,6 +75,7 @@ class Project:
                 if package == "project":
                     self.project_libs.add(lib)
         self.prefixes = sorted((s + "/" for s in self.folders), key=len, reverse=True)
+        self.sources = {lib: folder for folder, libs in self.folders.items() for lib in libs}
         layout = {k: sorted(v) for k, v in self.folders.items()}
         self.identity = json.dumps([manifest, layout], sort_keys=True).encode()
 
@@ -141,6 +142,23 @@ class Project:
         db.execute("""CREATE TABLE IF NOT EXISTS example(module, name, path, line,
             PRIMARY KEY(module,name,path)) WITHOUT ROWID""")
         db.execute("CREATE INDEX IF NOT EXISTS example_path ON example(path)")
+        # A generated name can have recorded uses without any source header.
+        # Index distinct (module, name) pairs, not another copy of every use.
+        create_lookup = not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='used_name'").fetchone()
+        db.create_function("leaf_name", 1, lambda name: name.rsplit(".", 1)[-1])
+
+        def forget(path):
+            if not create_lookup:
+                db.execute("""
+                    DELETE FROM used_name WHERE (leaf, name, module) IN (
+                        SELECT leaf_name(e.name), e.name, e.module FROM example e
+                        WHERE e.path=? AND NOT EXISTS (
+                            SELECT 1 FROM example x WHERE x.module=e.module
+                            AND x.name=e.name AND x.path<>e.path))
+                """, (path,))
+            db.execute("DELETE FROM example WHERE path=?", (path,))
+
         old = dict(db.execute("SELECT * FROM consumer"))
         for source, stamp, state in self.consumers(current):
             if old.get(source) == state:
@@ -151,15 +169,29 @@ class Project:
             if not record or self.consumer_stamp(self.artifact(module), stamp) != state:
                 continue
             data, _ = record
-            db.execute("DELETE FROM example WHERE path=?", (source,))
+            if source in old:
+                forget(source)
             uses = ((module, name, source, line) for module, name, line in references(data, self.build))
             db.executemany("INSERT OR IGNORE INTO example VALUES (?,?,?,?)", uses)
             del record, data
+            if not create_lookup:
+                db.execute("""
+                    INSERT OR IGNORE INTO used_name
+                    SELECT leaf_name(name), name, module FROM example WHERE path=?
+                """, (source,))
             db.execute("INSERT OR REPLACE INTO consumer VALUES (?,?)", (source, state))
             old.pop(source, None)
         for source in old:
-            db.execute("DELETE FROM example WHERE path=?", (source,))
+            forget(source)
             db.execute("DELETE FROM consumer WHERE path=?", (source,))
+        if create_lookup:
+            db.execute("""CREATE TABLE used_name(leaf, name, module,
+                PRIMARY KEY(leaf,name,module)) WITHOUT ROWID""")
+            # Stream the existing primary key in module order to deduplicate,
+            # then write the compact lookup in its own key order.
+            db.execute("""INSERT INTO used_name
+                SELECT leaf_name(name), name, module FROM example
+                GROUP BY module, name ORDER BY 1, 2, 3""")
 
     def evidence(self, db, module, name, source, line):
         record = self.record(module, source)
@@ -170,6 +202,10 @@ class Project:
         pos = decls.get(name) if isinstance(decls, dict) else None
         if not isinstance(pos, list) or len(pos) < 5 or pos[4] != line - 1:
             return "source"
+        site = self.use_site(db, module, name, compiled)
+        return f"used {self.module(site[0])}:{site[1]}" if site else "built"
+
+    def use_site(self, db, module, name, compiled):
         for path, at, state in db.execute("""
                 SELECT path, line, stamp FROM example JOIN consumer USING(path)
                 WHERE module=? AND name=?""", (module, name)):
@@ -181,8 +217,36 @@ class Project:
                 continue
             stamp = info.st_mtime_ns, info.st_ctime_ns, info.st_ino
             if self.consumer_stamp(self.artifact(self.module(path)), stamp) == state:
-                return f"used {self.module(path)}:{at}"
-        return "built"
+                return path, at
+        return None
+
+    def recorded_names(self, db, goal, suffix, limit):
+        """Return use sites, never an inferred declaration or an invented signature."""
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='used_name'").fetchone():
+            return []
+        matches = []
+        for name, module in db.execute("""
+            SELECT name, module FROM used_name WHERE leaf=? AND
+                (name=? OR (? AND substr(name, -length(?) - 1)='.' || ?))
+            ORDER BY name=? DESC, name, module
+        """, (goal.rsplit(".", 1)[-1], goal, suffix, goal, goal, goal)):
+            if matches and matches[0][3] == goal and name != goal:
+                break
+            if name.startswith("_private.") or "/" in module or ".." in module:
+                continue
+            folder = self.sources.get(module.partition(".")[0])
+            if folder is None:
+                continue
+            source = os.path.join(folder, module.replace(".", "/") + ".lean")
+            record = self.record(module, source)
+            if not record:
+                continue
+            site = self.use_site(db, module, name, record[1])
+            if site:
+                matches.append((*site, None, name, module))
+                if len(matches) == limit:
+                    break
+        return matches
 
     def describe(self, db, source, line, header, name, module):
         status = self.evidence(db, module, name, source, line)

@@ -38,7 +38,7 @@ For a busy checkout, let one caller refresh the index with the command above. Ot
   'Equator.Rigid.Special.Axis.support' 'Reheat.Axis.line_action'
 ```
 
-`--cached` also works with `--project`. It opens the existing database read-only, checks the files behind the top hits and omits changed or deleted hits with a warning. The limit applies to the remaining valid hits. A stale result at the top of the list cannot hide a valid result below it. New declarations, renames and new references need a refresh. On a miss, repeat the batch without `--cached` after the writer finishes. An empty checkout cache gives an explicit error.
+`--cached` also works with `--project`. It opens the existing database read-only, checks the files behind the top hits and omits changed or deleted hits with a warning. The limit applies to the remaining valid hits. A stale result at the top of the list cannot hide a valid result below it. New declarations, renames and new references need a refresh. On a miss, check the current source with `rg` or ask the writer to refresh. Other callers should keep using `--cached`. An empty checkout cache gives an explicit error.
 
 ## Lake project
 
@@ -68,6 +68,7 @@ Results from `--project` and `--on` include the qualified name, module and an ev
 | `source` | A source header was found. Its build is missing, older or unconfirmed. |
 | `built` | The module has an existing `.olean` and a matching `.ilean` declaration at this line. |
 | `used MODULE:LINE` | A built module in the current project contains a recorded reference to the declaration from its defining module. |
+| `reference` | A live project module records this name in its Lean references. The printed path and line locate the **use**. The index has no matching declaration header. |
 | `axiom` | In `--project` mode, the declaration is an explicit axiom. |
 | `statement` | In `--project` mode, the module's final component is `Challenge`. Explicit axioms retain the `axiom` label. |
 
@@ -76,6 +77,8 @@ A qualified name first looks for an exact declaration. In Lake projects, a short
 Project searches include single-name aliases such as `protected alias short := full`. The result shows the target and any deprecation attribute on the same line. The first refresh of an older project index scans the existing sources once to add these aliases. Concurrent readers can still use the previous snapshot.
 
 When a search phrase returns no matches, try a declaration name or two distinctive terms. A long description requires every term to occur in one indexed declaration or its module.
+
+Lean may generate a declaration from another one, for example with `@[to_additive]`. When no source name matches, a project query checks recorded uses before falling back to keyword matches. A search for `List.sum_replicate` can therefore lead to a line using that name even when only `List.prod_replicate` has a source header. A reference supplies neither a declaration signature nor a proof check. A reader of an older snapshot gains this lookup on the next refresh by the writer.
 
 Each project mode uses a separate local cache for each checkout and resolved library layout. The first search indexes the selected sources. Later searches also detect newly built project references. No query history is collected.
 
@@ -93,4 +96,4 @@ The [library list](config/library.txt) selects the root modules under each `rese
 
 ## Verification
 
-Run `uv run --offline --no-project python -B -m unittest discover -s test` in this repository. The tests create temporary projects, build artifacts and caches. They cover concurrent creation, reads during writes, incremental changes, alias migration, namespace suffixes, stale hits, worktree isolation and recovery after a macOS memory stop.
+Run `uv run --offline --no-project python -B -m unittest discover -s test` in this repository. The tests create temporary projects, build artifacts and caches. They cover concurrent creation, reads during writes, incremental changes, alias migration, namespace suffixes, generated names, stale references, worktree isolation and recovery after a macOS memory stop.

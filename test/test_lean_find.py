@@ -151,6 +151,54 @@ class ProjectTest(unittest.TestCase):
             f.truncate(9 * 1024**2)
         self.assertIn("[source]", status())
 
+    def test_generated_name_uses_a_live_reference(self):
+        base = self.work / "lib/.lake/build/lib/lean/Mathlib/Base"
+        write(base.with_suffix(".olean"), "object")
+        write(base.with_suffix(".ilean"), json.dumps({"module": "Mathlib.Base"}))
+        ref = [[0, "Mathlib.Base", "Long.List.generated"], {"usages": [[1, 0]]}]
+        for module in ("Definition", "More"):
+            write(self.work / f"ONModel3D/{module}.lean", "import Mathlib.Base\n#check Long.List.generated")
+            leaf = self.build.with_name(module)
+            write(leaf.with_suffix(".olean"), "object")
+            write(leaf.with_suffix(".ilean"),
+                  json.dumps({"module": "ONModel3D." + module, "references": ref}))
+        result = self.query("List.generated")
+        self.assertIn(".lean:2  [reference] Long.List.generated (import Mathlib.Base)", result.stdout)
+        self.assertIn("use sites", result.stderr)
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        self.assertNotIn("[reference]", self.query("--cached", "_root_.List.generated").stdout)
+        self.assertEqual(self.query("--cached", "generated").stdout, result.stdout)
+        # A read-only client can still use the old index while its owner updates it.
+        with closing(sqlite3.connect(self.database())) as db:
+            db.execute("DROP TABLE used_name")
+            db.commit()
+        self.assertFalse(self.query("--cached", "List.generated").stdout)
+        self.assertEqual(self.query("List.generated").stdout, result.stdout)
+        # The second use survives replacement of the first, including on a read-only snapshot.
+        self.source.write_text("theorem newer : True := trivial")
+        for mode in (["--cached"], []):
+            self.assertIn("More.lean:2  [reference]", self.query(*mode, "List.generated").stdout)
+        self.build.with_name("More.olean").unlink()
+        self.assertNotIn("[reference]", self.query("--cached", "List.generated").stdout)
+        self.assertNotIn("[reference]", self.query("List.generated").stdout)
+        with closing(sqlite3.connect(self.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM used_name").fetchone(), (0,))
+
+    def test_reference_does_not_override_source_or_survive_stale_provider(self):
+        base = self.work / "lib/.lake/build/lib/lean/Mathlib/Base"
+        write(base.with_suffix(".olean"), "object")
+        write(base.with_suffix(".ilean"), json.dumps({"module": "Mathlib.Base"}))
+        write(self.build.with_suffix(".olean"), "object")
+        ref = [[0, "Mathlib.Base", "Continuous.comp"], {"usages": [[1]]},
+               [0, "Mathlib.Base", "Continuous.generated"], {"usages": [[2]]}]
+        write(self.build.with_suffix(".ilean"),
+              json.dumps({"module": "ONModel3D.Definition", "references": ref}))
+        result = self.query("--batch", "Continuous.comp", "Continuous.generated")
+        self.assertIn("Base.lean:2  [source] Continuous.comp", result.stdout)
+        self.assertIn("[reference] Continuous.generated", result.stdout)
+        (self.work / "lib/Mathlib/Base.lean").write_text("def replaced := 1")
+        self.assertFalse(self.query("--cached", "Continuous.generated").stdout)
+
     def test_read_during_write(self):
         self.query("first")
         path = self.database()

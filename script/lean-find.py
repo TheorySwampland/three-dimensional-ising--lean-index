@@ -243,6 +243,10 @@ def project_search(db, text, limit, previous, dotted):
             print(f"No exact declaration for {text}. Showing name suffix matches.", file=sys.stderr)
         if rows or previous:
             return rows
+        sites = project.recorded_names(db, goal, suffix, limit)
+        if sites:
+            print(f"No indexed declaration for {text}. Showing recorded use sites.", file=sys.stderr)
+            return sites
     terms = [word for word in re.findall(r"\w+", text) if word.strip("_")]
     query = " ".join(f'"{word}"*' for word in terms)
     rows = project_rows(db, """
@@ -289,7 +293,7 @@ def project_rows(db, sql, params, limit):
         offset += size
         size = min(size * 2, 512)
     if False in fresh.values():
-        print("Omitted stale hits. Run without --cached to refresh.", file=sys.stderr)
+        print("Omitted stale hits. Have the index writer refresh without --cached.", file=sys.stderr)
     return rows
 
 
@@ -368,6 +372,8 @@ def refresh(db, roots):
 
 def describe(db, path, line, header, name, module):
     # A matching artifact or example never turns a statement or axiom into a proof.
+    if header is None:
+        return f"[reference] {name} (import {module})  Recorded use in {project.module(path)}"
     if args.selection:
         if AXIOM.match(header):
             return f"[axiom] {name} (module {module})  {header}"
@@ -466,7 +472,7 @@ if args.on or args.selection:
     if args.on:
         source = next((p for p in (cwd, *cwd.parents) if (p / "ONModel3D/Definition.lean").is_file()), None)
         if not source:
-            parser.error("run --on inside the O(N) Lean checkout")
+            parser.error("run --on from the O(N) Lean checkout, using the path to lean-find")
         config = HOME / "config/on.toml"
     else:
         source = next((p for p in (cwd, *cwd.parents) if (p / "lake-manifest.json").is_file()), None)
@@ -500,7 +506,7 @@ else:
     key = hashlib.sha256(os.fsencode(source)).hexdigest()[:16]
 database = cache / f"{key}.sqlite3"
 if args.cached and not database.is_file():
-    parser.error("no project index yet; run without --cached first")
+    parser.error("no project index yet; the index writer must run without --cached first")
 try:
     db = (sqlite3.connect(database.as_uri() + "?mode=ro", uri=True, timeout=30)
           if args.cached else sqlite3.connect(database, timeout=30))
@@ -509,7 +515,7 @@ try:
     answers = None
     if args.cached:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='revision'").fetchone():
-            parser.error("no committed project index yet; run without --cached first")
+            parser.error("no committed project index yet; the index writer must run without --cached first")
     else:
         with (cache / f"{key}.lock").open("a") as guard:
             answers = lookup(db, guard, roots, queries, args.n)
