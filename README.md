@@ -86,6 +86,8 @@ A qualified name first looks for an exact declaration. In Lake projects, a short
 
 Project searches include single-name aliases such as `protected alias short := full`. The result shows the target. Newly indexed headers also include a deprecation attribute written on the preceding line. The first refresh of an older project index scans the existing sources once to add these aliases. Concurrent readers can still use the previous snapshot.
 
+For a dotted name, a namespace suffix match locates a declaration. If the name only returns keyword matches, a cached search prints the scan start time on stderr when available. Check newer sources with `rg` or ask the writer to refresh.
+
 When a search phrase returns no matches, try a declaration name or two distinctive terms. A long description requires every term to occur in one indexed declaration or its module.
 
 Lean may generate a declaration from another one, for example with `@[to_additive]`. When no source name matches, a project query checks recorded uses before falling back to keyword matches. A search for `List.sum_replicate` can therefore lead to a line using that name even when only `List.prod_replicate` has a source header. A reference supplies neither a declaration signature nor a proof check. A reader of an older snapshot gains this lookup on the next refresh by the writer.

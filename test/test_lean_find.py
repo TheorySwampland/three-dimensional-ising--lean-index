@@ -92,6 +92,7 @@ class ProjectTest(unittest.TestCase):
             result = self.query(*mode, "-n", "1", "Axis.support")
             self.assertIn("Long.Axis.support (import", result.stdout)
             self.assertIn("suffix", result.stderr)
+            self.assertNotIn("No exact", result.stderr)
         self.assertNotIn("suffix", self.query("_root_.Axis.support").stderr)
         write(self.work / "ONModel3D/Local.lean",
               "namespace Axis\nlemma support : True := trivial\nend Axis")
@@ -99,6 +100,27 @@ class ProjectTest(unittest.TestCase):
         self.assertIn(" Axis.support (import", exact.stdout)
         self.assertNotIn("Long.Axis.support", exact.stdout)
         self.assertFalse(exact.stderr)
+
+    def test_cached_keyword_fallback_reports_snapshot_start(self):
+        self.source.write_text("theorem pressure (Axis : True) : True := Axis")
+        self.query("pressure")
+        with closing(sqlite3.connect(self.database())) as db:
+            db.execute("UPDATE project_scan SET started=1000000000")
+            db.commit()
+        late = self.work / "ONModel3D/Late.lean"
+        write(late, "namespace Full.Axis\ntheorem pressure : True := trivial\nend Full.Axis")
+        old = self.query("--cached", "Axis.pressure")
+        self.assertIn("keyword matches", old.stderr)
+        self.assertIn("1970-01-01 00:00:01 UTC", old.stderr)
+        self.assertNotIn("Late.lean", old.stdout)
+        with closing(sqlite3.connect(self.database())) as db:
+            db.execute("DROP TABLE project_scan")
+            db.commit()
+        self.assertIn("keyword matches", self.query("--cached", "Axis.pressure").stderr)
+        updated = self.query("--changed-only", "Axis.pressure")
+        self.assertIn("Full.Axis.pressure", updated.stdout)
+        self.assertIn("namespace suffix", updated.stderr)
+        self.assertFalse(self.query("--cached", "Axis.missing").stdout)
 
     def test_stale_top_hit_does_not_hide_valid_result(self):
         for tag in ["AA", "BB", "CC"]:

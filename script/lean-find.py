@@ -268,7 +268,7 @@ def project_search(db, text, limit, previous, dotted):
         if dotted and rows:
             if rows[0][3] == goal:
                 return [row for row in rows if row[3] == goal]
-            print(f"No exact declaration for {text}. Showing name suffix matches.", file=sys.stderr)
+            print(f"Matched {text} by namespace suffix.", file=sys.stderr)
         if rows or previous:
             return rows
         sites = project.recorded_names(db, goal, suffix, limit)
@@ -283,7 +283,14 @@ def project_search(db, text, limit, previous, dotted):
             bm25(decl, 10, 3, 0.3, 0.5), path, line, d.rowid
     """, (query,), limit)
     if dotted and rows:
-        print(f"No exact declaration for {text}. Showing keyword matches.", file=sys.stderr)
+        snapshot_time = ""
+        if args.cached and db.execute("SELECT 1 FROM sqlite_master WHERE name='project_scan'").fetchone():
+            row = db.execute("""
+                SELECT datetime(started / 1000000000, 'unixepoch') FROM project_scan WHERE id=1
+            """).fetchone()
+            if row and row[0]:
+                snapshot_time = f" in the snapshot from {row[0]} UTC"
+        print(f"No exact declaration for {text}{snapshot_time}. Showing keyword matches.", file=sys.stderr)
     return rows
 
 
